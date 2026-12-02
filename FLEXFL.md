@@ -179,8 +179,9 @@ It also writes `baseline_tuning.csv`: one row per protocol and fold with `target
 `refit_seconds`, `reused_from` and `corpus_sha256`. Protocols that share a fold share its fit:
 the later one names the earlier in `reused_from` and records zero seconds. `--jobs` runs the
 inner fits on that many processes; the choice does not depend on it.
-`--no-tables` skips every FlexFL CSV, this one included, and keeps the equation and the notes; a
-later run without `--tune-boosting` removes an earlier `baseline_tuning.csv`.
+`--no-tables` skips every FlexFL CSV, this one included, and keeps the equation and the notes. A
+later `--baselines` or `--extrapolation` run that writes its tables without `--tune-boosting` removes an
+earlier `baseline_tuning.csv`; a run without any baseline flag leaves both baseline files as they were.
 
 ## Practice diagnostics
 
