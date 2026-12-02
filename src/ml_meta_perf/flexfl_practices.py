@@ -30,6 +30,7 @@ from ml_meta_perf.config import (
     MET,
     NOT_TESTED,
     QUALIFIED,
+    BoostingTuningConfig,
     Configuration,
     EffectsConfig,
     OpaqueConfig,
@@ -738,26 +739,30 @@ def model_vs_dataset_size(
     observed = True
     failures: list[str] = []
     for name in ("comm_bytes_total", "comm_time_total_s"):
-        values = per_dataset[name].to_numpy()
+        values = per_dataset[name].to_numpy().astype(float)
+        measured = np.isfinite(values)
+        unmeasured = int((~measured).sum())
         pair = [
             check(
                 "Spearman(per-dataset median log1p, total_parameters)",
                 "Spearman",
-                rank_correlation(values, parameters),
-                datasets,
+                rank_correlation(values[measured], parameters[measured]),
+                int(measured.sum()),
                 ">=",
                 config.size_rho,
                 config.min_datasets,
+                dropped=unmeasured,
                 target=name,
             ),
             check(
                 "Spearman(per-dataset median log1p, n_samples)",
                 "Spearman",
-                rank_correlation(values, samples),
-                datasets,
+                rank_correlation(values[measured], samples[measured]),
+                int(measured.sum()),
                 "|x| <",
                 config.size_rho,
                 config.min_datasets,
+                dropped=unmeasured,
                 target=name,
             ),
         ]
@@ -1260,6 +1265,7 @@ def build_parser() -> ArgumentParser:
     parser.add_argument("--search", type=Configuration, help="unused here")
     parser.add_argument("--selection", type=SelectionConfig, help="unused here")
     parser.add_argument("--opaque", type=OpaqueConfig, help="unused here")
+    parser.add_argument("--boosting_tuning", type=BoostingTuningConfig, help="unused here")
     parser.add_argument("--effects", type=EffectsConfig, help="min_frequency marks a stable term")
     parser.add_argument("--sweep", type=SweepConfig, help="unused here")
     parser.add_argument("--flexfl_practices", type=PracticesConfig, help="the practice criteria and thresholds")

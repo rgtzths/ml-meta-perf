@@ -111,6 +111,7 @@ every fitted model are clipped to the training fold's range, as E3's are.
   restricts the rows.
 - `GradientBoosting (<n> stages)`: scikit-learn's regressor on the E3 fit's features, at the
   `opaque` sizes in `config/study.json`, untuned.
+- `GradientBoosting (tuned)`: with `--tune-boosting` only; see [Tuned gradient boosting](#tuned-gradient-boosting).
 - `analytic oracle (observed n_epochs)` and `analytic (E3 n_epochs)`: `comm_bytes_total` only,
   with no fitted constant and never clipped. A model-sized message carries its pickled size, the
   `{"type", "data"}` dictionary FlexFL's Raw message layer pickles at protocol 4 with the weights
@@ -176,6 +177,32 @@ training side of their lookup. Each such count is written to `baseline_notes.txt
 `combo` column skips the twin mean, and one without a `strategy` column skips the line, each
 with a note.
 
+## Tuned gradient boosting
+
+`--tune-boosting` does what `--baselines` does, with the extrapolation protocols when
+`--extrapolation` is also given, and adds a `GradientBoosting (tuned)` row under every
+protocol. Each fold chooses its stages, learning rate and depth from the `boosting_tuning`
+grid in `config/study.json` on its own training rows only, split the way the protocol splits
+every row: by dataset under `loo_dataset`, by `fl_algo` under `loo_model`, by `strategy`
+under `loo_distribution` and the `holdout_` protocols, by the extra split's own labels under
+an extra split, and under the two worker protocols into the training runs with at most
+`boosting_tuning.worker_cut` workers and those with more. The grid point with the best R2
+over the pooled inner predictions, each clipped to its inner training range, wins; ties go to
+fewer stages, then the lower learning rate, then the shallower depth. The fold then refits at
+that point on all its training rows. The in-sample row chooses on leave-one-dataset-out over
+every row and refits on every row, so it is descriptive, not held out. A protocol whose
+training fold has no inner split, such as fewer than two groups, gets no tuned row and a note.
+
+It also writes `baseline_tuning.csv`: one row per protocol and fold with `target`,
+`protocol`, `fold` (the held-out group), `n_train`, `n_test`, `inner_folds`, the chosen
+`n_estimators`, `learning_rate` and `max_depth`, `inner_r2`, `tune_seconds`,
+`refit_seconds`, `reused_from` and `corpus_sha256`. Protocols that share a fold share its fit:
+the later one names the earlier in `reused_from` and records zero seconds. `--jobs` runs the
+inner fits on that many processes; the choice does not depend on it.
+`--no-tables` skips every FlexFL CSV, this one included, and keeps the equation and the notes. A
+later `--baselines` or `--extrapolation` run that writes its tables without `--tune-boosting` removes an
+earlier `baseline_tuning.csv`; a run without any baseline flag leaves both baseline files as they were.
+
 ## Practice diagnostics
 
 `ml-meta-perf-practices` tests four FL practices against a FlexFL corpus and the per-target tables of an
@@ -204,7 +231,8 @@ terms, each reselected in at least `effects.min_frequency` of the exclusions (P4
 variance in terms containing `total_parameters` to exceed that for `n_samples` by at least
 `flexfl_practices.size_share_gap` in each communication equation), and `qualified` otherwise, including a
 contradicted practice. A not-tested reason also names any observed criterion that failed. Spearman comparisons
-need at least `flexfl_practices.min_datasets` datasets. A comparison that cannot be computed (a constant
+need at least `flexfl_practices.min_datasets` datasets; P4's communication comparisons count only datasets
+with a finite median. A comparison that cannot be computed (a constant
 column, or no finite pair) is reported as `not computable`, and one with too few matched units as
 `too few matched units`.
 
@@ -222,8 +250,8 @@ source (`corpus`, the target's `feature_evidence.csv` or `term_frequency.csv`, o
 the outcome rests on; per-algorithm and descriptive rows are reported only. On equation rows, `decile_difference`
 holds when its sign is the expected one and `supported` when the feature also passes all four filters in a
 stable term; a feature shared by several parts appears once, with the parts in `note`. On corpus rows, `note`
-is `not computable` when the value could not be computed (for a P4 share: a term feature missing from the corpus, a non-finite value, an equation with no terms, or zero output variance) and `N non-finite units dropped` when pairs (P1, P3)
-or cells (P2) with a non-finite value were left out, joined by `; ` when both apply. Time and byte differences
+is `not computable` when the value could not be computed (for a P4 share: a term feature missing from the corpus, a non-finite value, an equation with no terms, or zero output variance) and `N non-finite units dropped` when pairs (P1, P3),
+cells (P2) or datasets (P4) with a non-finite value were left out, joined by `; ` when both apply. Time and byte differences
 are on the log1p scale; mape is a fraction.
 
 ## FiCloud 2025 equations
@@ -264,6 +292,9 @@ ml-meta-perf --target comm_bytes_total --log-target --data meta_dataset.csv --ba
 
 # the baselines plus the worker-count and distribution protocols, in the same files
 ml-meta-perf --target comm_bytes_total --log-target --data meta_dataset.csv --extrapolation
+
+# the same, with gradient boosting tuned inside every training fold; adds baseline_tuning.csv
+ml-meta-perf --target comm_bytes_total --log-target --data meta_dataset.csv --extrapolation --tune-boosting --jobs 12
 
 # the configuration sweep on the same target
 ml-meta-perf-search --target total_time_s --log-target --data meta_dataset.csv --output results/sweep_time

@@ -30,6 +30,7 @@ from jsonargparse import ActionConfigFile, ArgumentParser, Namespace  # pyright:
 
 from ml_meta_perf.config import (
     DEFAULT_CONFIG_PATH,
+    BoostingTuningConfig,
     Configuration,
     EffectsConfig,
     OpaqueConfig,
@@ -228,6 +229,9 @@ def build_parser() -> ArgumentParser:
     parser.add_argument("--selection", type=SelectionConfig, help="the equation-length rule")
     parser.add_argument("--effects", type=EffectsConfig, help="the FlexFL feature evidence filters")
     parser.add_argument("--opaque", type=OpaqueConfig, help="the opaque regressors' sizes")
+    parser.add_argument(
+        "--boosting_tuning", type=BoostingTuningConfig, help="the grid of the tuned FlexFL GradientBoosting baseline"
+    )
     parser.add_argument("--sweep", type=SweepConfig, help="the grid `ml-meta-perf-search` explores (unused here)")
     parser.add_argument(
         "--flexfl_practices", type=PracticesConfig, help="the FlexFL practice criteria (`ml-meta-perf-practices`)"
@@ -247,6 +251,12 @@ def build_parser() -> ArgumentParser:
         action="store_true",
         help="FlexFL targets: --baselines plus the worker-count and distribution extrapolation protocols",
     )
+    parser.add_argument(
+        "--tune-boosting",
+        action="store_true",
+        help="FlexFL targets: --baselines plus GradientBoosting tuned inside every training fold (baseline_tuning.csv)",
+    )
+    parser.add_argument("--jobs", type=int, default=1, help="processes for --tune-boosting's inner fits")
     parser.add_argument("--output", type=str, default="results", help="directory for the equations and CSV tables")
     parser.add_argument("--figures", type=str, default="assets/figures", help="directory for the generated figures")
     # The generated results go *into* the chapters that discuss them, between markers, rather
@@ -296,13 +306,14 @@ def _run_flexfl_cli(arguments: Namespace) -> int:
         (destination / "equation.txt").write_text(
             equation_text(report.equation.equation, schema.label) + "\n", encoding="utf-8"
         )
-        report.equation.curve.write_csv(destination / "curve.csv")
-        report.effects.write_csv(destination / "term_effects.csv")
-        report.shares.write_csv(destination / "group_shares.csv")
-        report.terms.write_csv(destination / "term_frequency.csv")
-        report.features.write_csv(destination / "feature_evidence.csv")
+        if not arguments.no_tables:
+            report.equation.curve.write_csv(destination / "curve.csv")
+            report.effects.write_csv(destination / "term_effects.csv")
+            report.shares.write_csv(destination / "group_shares.csv")
+            report.terms.write_csv(destination / "term_frequency.csv")
+            report.features.write_csv(destination / "feature_evidence.csv")
         print(f"\nequation written to {destination}")
-    if arguments.baselines or arguments.extrapolation:
+    if arguments.baselines or arguments.extrapolation or arguments.tune_boosting:
         comparison = run_baselines(
             arguments.data,
             schema,
@@ -311,6 +322,8 @@ def _run_flexfl_cli(arguments: Namespace) -> int:
             arguments.opaque,
             report=report,
             extrapolation=arguments.extrapolation,
+            tuning=arguments.boosting_tuning if arguments.tune_boosting else None,
+            jobs=arguments.jobs,
         )
         for note in comparison.notes:
             print(note, file=sys.stderr)
@@ -319,10 +332,15 @@ def _run_flexfl_cli(arguments: Namespace) -> int:
             _show(comparison.table)
         if arguments.output:
             folder = Path(arguments.output) / "flexfl" / schema.slug
-            comparison.table.write_csv(folder / "baseline_comparison.csv")
             notes = "".join(f"{note}\n" for note in comparison.notes)
             (folder / "baseline_notes.txt").write_text(notes, encoding="utf-8")
-            print(f"\nbaselines written to {folder / 'baseline_comparison.csv'}")
+            if not arguments.no_tables:
+                comparison.table.write_csv(folder / "baseline_comparison.csv")
+                if comparison.tuning is not None:
+                    comparison.tuning.write_csv(folder / "baseline_tuning.csv")
+                else:
+                    (folder / "baseline_tuning.csv").unlink(missing_ok=True)
+                print(f"\nbaselines written to {folder / 'baseline_comparison.csv'}")
     print(f"\ncompleted in {time.perf_counter() - started:.1f}s")
     return 0
 
@@ -347,6 +365,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--baselines applies only to a FlexFL --target")
     if arguments.extrapolation and arguments.target == "mcc":
         parser.error("--extrapolation applies only to a FlexFL --target")
+    if arguments.tune_boosting and arguments.target == "mcc":
+        parser.error("--tune-boosting applies only to a FlexFL --target")
+    if arguments.jobs < 1:
+        parser.error(f"--jobs must be at least 1, got {arguments.jobs}")
     if arguments.target != "mcc":
         return _run_flexfl_cli(arguments)
     phases = phases_of(arguments)
