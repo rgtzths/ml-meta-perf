@@ -356,15 +356,26 @@ class RunTest(unittest.TestCase):
         self.assertNotAlmostEqual(found[X7_PROPORTION], found[X7_COUNT])
 
     def test_a_corpus_mixing_early_stop_rules_is_an_error(self) -> None:
-        frame = _corpus().with_columns(
-            pl.lit("validation_loss").alias("early_stop_on"),
-            (pl.col("num_workers") > 20).cast(pl.Int64).alias("min_epochs"),
-        )
+        corpus_frame = _corpus()
+        split = pl.col("num_workers") > 20
+        mixed = {
+            "min_epochs varies": corpus_frame.with_columns(
+                pl.lit("validation_loss").alias("early_stop_on"), split.cast(pl.Int64).alias("min_epochs")
+            ),
+            "early_stop_on varies": corpus_frame.with_columns(
+                pl.when(split).then(pl.lit("loss")).otherwise(pl.lit("mcc")).alias("early_stop_on"),
+                pl.lit(10).alias("min_epochs"),
+            ),
+            "only min_epochs present": corpus_frame.with_columns(split.cast(pl.Int64).alias("min_epochs")),
+        }
+        for label, frame in mixed.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as folder:
+                corpus, side = _write(Path(folder), frame, SIDE)
+                with self.assertRaisesRegex(ValueError, "mixes early-stop rules"):
+                    ficloud.load_corpus(corpus, side)
         with tempfile.TemporaryDirectory() as folder:
-            corpus, side = _write(Path(folder), frame, SIDE)
-            with self.assertRaisesRegex(ValueError, "mixes early-stop rules"):
-                ficloud.load_corpus(corpus, side)
-            corpus, side = _write(Path(folder), frame.with_columns(pl.lit(1).alias("min_epochs")), SIDE)
+            single = corpus_frame.with_columns(pl.lit("loss").alias("early_stop_on"), pl.lit(10).alias("min_epochs"))
+            corpus, side = _write(Path(folder), single, SIDE)
             self.assertIn("min_epochs", ficloud.load_corpus(corpus, side).columns)
 
     def test_a_repeated_side_table_dataset_is_an_error(self) -> None:
@@ -376,15 +387,26 @@ class RunTest(unittest.TestCase):
                 ficloud.load_corpus(corpus, side)
 
     def test_missing_or_negative_targets_are_an_error(self) -> None:
+        clf_a, clf_b = pl.col("dataset") == "clf_a", pl.col("dataset") == "clf_b"
         cases = {
-            "total_time_s": pl.when(pl.col("dataset") == "clf_a").then(-1.0).otherwise(pl.col("total_time_s")),
-            "performance": pl.when(pl.col("dataset") == "clf_b").then(None).otherwise(pl.col("performance")),
+            ("total_time_s", "negative"): pl.when(clf_a).then(-1.0).otherwise(pl.col("total_time_s")),
+            ("performance", "missing"): pl.when(clf_b).then(None).otherwise(pl.col("performance")),
+            ("performance", "infinite"): pl.when(clf_b).then(float("inf")).otherwise(pl.col("performance")),
         }
-        for column, value in cases.items():
-            with self.subTest(column), tempfile.TemporaryDirectory() as folder:
+        for (column, label), value in cases.items():
+            with self.subTest(column=column, value=label), tempfile.TemporaryDirectory() as folder:
                 corpus, side = _write(Path(folder), _corpus().with_columns(value.alias(column)), SIDE)
                 with self.assertRaisesRegex(ValueError, f"{column} has missing, non-finite or negative values"):
                     ficloud.run(corpus, side)
+
+    def test_a_negative_mcc_is_scored(self) -> None:
+        frame = _corpus().with_columns(
+            pl.when(pl.col("dataset") == "clf_a").then(-0.25).otherwise(pl.col("performance")).alias("performance")
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            corpus, side = _write(Path(folder), frame, SIDE)
+            table, _ = ficloud.run(corpus, side)
+        self.assertTrue(table.filter(pl.col("target") == ficloud.MCC).height > 0)
 
     def test_side_table_dataset_missing_from_the_corpus_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
