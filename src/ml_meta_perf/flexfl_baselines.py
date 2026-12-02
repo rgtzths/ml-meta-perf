@@ -38,6 +38,16 @@ each on its held-out rows only:
   (the ``strategy`` column) and train on the other two, pooled; ``holdout_<strategy>`` scores
   each fold alone. Runs with another strategy are in no fold.
 
+Two lookups are scored under these protocols only, clipped like the fitted models:
+
+* **twin mean (same cell)**, under the distribution protocols: the mean target of the training
+  runs of the held-out run's cell, the same ``combo``, ``dataset`` and ``fl_algo``.
+* **log-workers line (per dataset, fl_algo, strategy)**, under the worker protocols: a
+  least-squares line of the target on ``log(num_workers)``, fitted per ``dataset``, ``fl_algo``
+  and ``strategy`` on the training runs.
+
+A held-out run neither lookup can place gets a training mean, counted in the notes.
+
 Protocols E3 does not report itself get *E3 (fixed form)* rows from the published equation, its
 terms kept and its weights refit on each training fold. Those terms were chosen with the
 held-out rows' targets in view, so these rows are an upper estimate too; *E3 (form per fold)*
@@ -86,9 +96,12 @@ WORKERS = "extrapolate_workers"
 UNCLIPPED = "_unclipped"
 POOLED_DISTRIBUTION = "loo_distribution"
 HOLDOUT = "holdout_"
-EXTRAPOLATION_PROTOCOLS = frozenset(
-    {WORKERS, WORKERS + UNCLIPPED, POOLED_DISTRIBUTION, *(f"{HOLDOUT}{name}" for name in DISTRIBUTIONS)}
-)
+WORKER_PROTOCOLS = frozenset({WORKERS, WORKERS + UNCLIPPED})
+DISTRIBUTION_PROTOCOLS = frozenset({POOLED_DISTRIBUTION, *(f"{HOLDOUT}{name}" for name in DISTRIBUTIONS)})
+EXTRAPOLATION_PROTOCOLS = WORKER_PROTOCOLS | DISTRIBUTION_PROTOCOLS
+CELL_COLUMN = "combo"
+TWIN_MEAN = "twin mean (same cell)"
+WORKER_LINE = "log-workers line (per dataset, fl_algo, strategy)"
 ANALYTIC_COLUMNS: tuple[str, ...] = ("min_workers", "pool_batches", "n_epochs")
 FLEXFL_PICKLE_PROTOCOL = 4
 FL_ALGOS: tuple[str, ...] = ("CentralizedSync", "CentralizedAsync", "DecentralizedSync", "DecentralizedAsync")
@@ -249,6 +262,72 @@ def out_of_fold(fit_predict: FitPredict, truth: np.ndarray, labels: np.ndarray, 
 
 def fold_mean(truth: np.ndarray) -> FitPredict:
     return lambda train, test: np.full(int(test.sum()), float(truth[train].mean()))
+
+
+def group_codes(*labels: np.ndarray) -> np.ndarray:
+    """One integer per row, equal for rows that agree on every label array."""
+    codes = np.column_stack([np.unique(np.asarray(values), return_inverse=True)[1] for values in labels])
+    return np.unique(codes, axis=0, return_inverse=True)[1].reshape(-1)
+
+
+def fold_twin_mean(cells: np.ndarray, truth: np.ndarray, fallbacks: list[int]) -> FitPredict:
+    """Each test row's mean target over the training rows of its cell (``cells``, from `group_codes`,
+    -1 for a row with no cell).
+
+    A test row with no cell, or whose cell has no training row, gets the training rows' mean; each
+    fit appends how many did to ``fallbacks``."""
+    size = int(cells.max()) + 1
+
+    def fit_predict(train: np.ndarray, test: np.ndarray) -> np.ndarray:
+        known = train & (cells >= 0)
+        counts = np.bincount(cells[known], minlength=size)
+        sums = np.bincount(cells[known], weights=truth[known], minlength=size)
+        held = cells[test]
+        found = held >= 0
+        found[found] = counts[held[found]] > 0
+        predicted = np.full(held.shape, float(truth[train].mean()))
+        predicted[found] = sums[held[found]] / counts[held[found]]
+        fallbacks.append(int(np.sum(~found)))
+        return predicted
+
+    return fit_predict
+
+
+def fold_worker_line(
+    groups_of: np.ndarray, workers: np.ndarray, truth: np.ndarray, fallbacks: list[tuple[int, int]]
+) -> FitPredict:
+    """Each test row's value on a least-squares line of the target on ``log(workers)``, fitted
+    on the training rows of its group (``groups_of``, from `group_codes`, -1 for a row with no group).
+
+    A group with one training worker count predicts its training mean; a row with no group, or whose
+    group has no training row, the training rows' mean. Each fit appends both counts of test rows to
+    ``fallbacks``. Rows with a nonpositive worker count need ``groups_of`` -1."""
+    size = int(groups_of.max()) + 1
+    x = np.log(np.where(groups_of >= 0, workers, 1.0))
+
+    def fit_predict(train: np.ndarray, test: np.ndarray) -> np.ndarray:
+        known = train & (groups_of >= 0)
+        group, xs, ys = groups_of[known], x[known], truth[known]
+        n = np.bincount(group, minlength=size).astype(np.float64)
+        mean_x = np.bincount(group, weights=xs, minlength=size) / np.maximum(n, 1.0)
+        mean_y = np.bincount(group, weights=ys, minlength=size) / np.maximum(n, 1.0)
+        dx = xs - mean_x[group]
+        sxx = np.bincount(group, weights=dx * dx, minlength=size)
+        sxy = np.bincount(group, weights=dx * (ys - mean_y[group]), minlength=size)
+        pairs = np.unique(np.column_stack([group, workers[known]]), axis=0)
+        distinct = np.bincount(pairs[:, 0].astype(np.int64), minlength=size)
+        sloped = distinct >= 2
+        slope = np.where(sloped, sxy / np.where(sloped, sxx, 1.0), 0.0)
+        held = groups_of[test]
+        fitted = held >= 0
+        fitted[fitted] = n[held[fitted]] > 0
+        predicted = np.full(held.shape, float(truth[train].mean()))
+        placed = held[fitted]
+        predicted[fitted] = mean_y[placed] + slope[placed] * (x[test][fitted] - mean_x[placed])
+        fallbacks.append((int(np.sum(~sloped[placed])), int(np.sum(~fitted))))
+        return predicted
+
+    return fit_predict
 
 
 def fold_boosting(design: np.ndarray, truth: np.ndarray, opaque: OpaqueConfig) -> FitPredict:
@@ -440,6 +519,64 @@ def _scores(model: str, protocol: str, truth: np.ndarray, predicted: np.ndarray)
     return {"model": model, "protocol": protocol, "r2": scores.r2, "mae": scores.mae, "n": scores.n}
 
 
+def lookup_rows(
+    frame: pl.DataFrame,
+    schema: Schema,
+    truth: np.ndarray,
+    protocols: Mapping[str, Protocol],
+    notes: list[str],
+) -> list[dict[str, object]]:
+    """The twin-mean rows under the distribution protocols and the log-workers line rows under the
+    worker protocols, both clipped like the other fitted rows; fallbacks and skips go to ``notes``."""
+    rows: list[dict[str, object]] = []
+    dataset, algorithm = groups(frame, schema.dataset_column), groups(frame, schema.model_column)
+    distribution = {label: protocol for label, protocol in protocols.items() if label in DISTRIBUTION_PROTOCOLS}
+    if distribution and CELL_COLUMN not in frame.columns:
+        notes.append(f"{TWIN_MEAN} skipped: the corpus has no {CELL_COLUMN} column")
+    elif distribution:
+        cell = frame[CELL_COLUMN].fill_null("").to_numpy().astype(str)
+        missing: list[int] = []
+        cells = np.where(cell == "", -1, group_codes(cell, dataset, algorithm))
+        twins = fold_twin_mean(cells, truth, missing)
+        twin_fits: dict[Fold, np.ndarray] = {}
+        rows += [
+            _held_out_scores(
+                TWIN_MEAN, label, truth, held_out(twins, truth, protocol, schema.bounds, twin_fits), protocol
+            )
+            for label, protocol in distribution.items()
+        ]
+        if sum(missing):
+            notes.append(
+                f"{TWIN_MEAN}: {sum(missing)} held-out runs have no {CELL_COLUMN} or no training run of "
+                "their cell and get their fold's training mean"
+            )
+    workers = {label: protocol for label, protocol in protocols.items() if label in WORKER_PROTOCOLS}
+    if workers and DISTRIBUTION_COLUMN not in frame.columns:
+        notes.append(f"{WORKER_LINE} skipped: the corpus has no {DISTRIBUTION_COLUMN} column")
+    elif workers:
+        strategy = frame[DISTRIBUTION_COLUMN].fill_null("").to_numpy().astype(str)
+        pool = frame[WORKER_COLUMN].to_numpy().astype(np.float64)
+        fallbacks: list[tuple[int, int]] = []
+        placeable = (strategy != "") & (pool > 0)
+        keys = np.where(placeable, group_codes(dataset, algorithm, strategy), -1)
+        line = fold_worker_line(keys, pool, truth, fallbacks)
+        line_fits: dict[Fold, np.ndarray] = {}
+        rows += [
+            _held_out_scores(
+                WORKER_LINE, label, truth, held_out(line, truth, protocol, schema.bounds, line_fits), protocol
+            )
+            for label, protocol in workers.items()
+        ]
+        flat, unseen = (sum(column) for column in zip(*fallbacks, strict=True))
+        if flat or unseen:
+            notes.append(
+                f"{WORKER_LINE}: {flat} held-out runs in groups with one training worker count get the "
+                f"group's training mean, {unseen} with no {DISTRIBUTION_COLUMN}, a nonpositive "
+                f"{WORKER_COLUMN} or no training run in their group the fold's training mean"
+            )
+    return rows
+
+
 def _held_out_scores(
     model: str, label: str, truth: np.ndarray, predicted: np.ndarray, protocol: Protocol
 ) -> dict[str, object]:
@@ -472,7 +609,7 @@ def run_baselines(
     study = load_config()
     config, opaque = config or study.search, opaque or study.opaque
     report = report or run_flexfl(resolved, schema, config, selection)
-    frame = load(resolved, schema, extra_columns=ANALYTIC_COLUMNS, label_columns=(DISTRIBUTION_COLUMN,))
+    frame = load(resolved, schema, extra_columns=ANALYTIC_COLUMNS, label_columns=(DISTRIBUTION_COLUMN, CELL_COLUMN))
     truth = target(frame, schema)
     if truth.shape[0] != report.equation.in_sample["n"]:
         raise ValueError(
@@ -530,6 +667,8 @@ def run_baselines(
             )
             for label, protocol in protocols.items()
         ]
+
+    rows += lookup_rows(frame, schema, truth, protocols, notes)
 
     if schema.target_column == ANALYTIC_TARGET:
         columns, reason = _analytic_inputs(frame, schema)

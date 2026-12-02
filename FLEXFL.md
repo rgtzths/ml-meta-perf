@@ -96,7 +96,7 @@ no configured margin needs an explicit `--effects` configuration.
 `baseline_comparison.csv` next to the equation: one row per model and protocol with
 `target`, `model`, `protocol`, `r2`, `mae`, `n` and `corpus_sha256`, the first twelve hex
 digits of the CSV's SHA-256. It also writes `baseline_notes.txt`, empty unless a baseline was
-skipped. Every model is scored on the fitted scale, `log1p` with `--log-target`. In-sample
+skipped or fell back. Every model is scored on the fitted scale, `log1p` with `--log-target`. In-sample
 predictions are bounded only by the target's bounds, as E3's are. Held-out predictions of
 every fitted model are clipped to the training fold's range, as E3's are.
 
@@ -155,6 +155,26 @@ included, so these `E3 (fixed form)` scores are an upper estimate too; `E3 (form
 the row whose terms no held-out target chose. A protocol whose fold has an empty side, or a
 corpus missing one of the three strategies, is skipped with a note on stderr and in
 `baseline_notes.txt`.
+
+Two lookups, which fit no model of the features, are scored under these protocols only and
+clipped like the other fitted rows:
+
+- `twin mean (same cell)`, under `loo_distribution` and `holdout_<strategy>`: each held-out run's
+  prediction is the mean target, on the fitted scale, of the training runs of its cell, the same
+  `combo`, `dataset` and `fl_algo`. The strategies of a cell share their hyperparameters, so in a
+  complete grid these are the cell's runs under the two training strategies.
+- `log-workers line (per dataset, fl_algo, strategy)`, under both worker protocols: a
+  least-squares line of the target, on the fitted scale, on `log(num_workers)`, fitted on the
+  training runs of each `dataset`, `fl_algo` and `strategy` and evaluated at the held-out run's
+  worker count.
+
+A held-out run with no `combo`, or whose cell has no training run, gets its fold's training
+mean; a group with a single training worker count predicts its training mean, and a run with no
+`strategy`, a nonpositive `num_workers` or no training run in its group the fold's training mean.
+Runs without a `combo` or `strategy`, or with a nonpositive `num_workers`, are left out of the
+training side of their lookup. Each such count is written to `baseline_notes.txt`. A corpus without a
+`combo` column skips the twin mean, and one without a `strategy` column skips the line, each
+with a note.
 
 ## Practice diagnostics
 

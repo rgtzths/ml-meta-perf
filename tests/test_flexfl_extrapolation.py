@@ -23,6 +23,8 @@ from ml_meta_perf.flexfl_baselines import (
     ANALYTIC_COLUMNS,
     ORACLE,
     PREDICTED,
+    TWIN_MEAN,
+    WORKER_LINE,
     BaselineComparison,
     Fold,
     Protocol,
@@ -289,7 +291,8 @@ class RunBaselinesExtrapolationTest(unittest.TestCase):
         table = comparison.table
         self.assertEqual(set(table["protocol"]), DEFAULT | NEW)
         for protocol in NEW:
-            self.assertEqual(models(table.filter(pl.col("protocol") == protocol)), E3 | LEARNED)
+            lookup = WORKER_LINE if protocol.startswith("extrapolate_workers") else TWIN_MEAN
+            self.assertEqual(models(table.filter(pl.col("protocol") == protocol)), E3 | LEARNED | {lookup})
         counts = {
             "extrapolate_workers": 12,
             "holdout_iid": 12,
@@ -337,7 +340,7 @@ class RunBaselinesExtrapolationTest(unittest.TestCase):
             cell(table, "E3 (fixed form)", "loo_dataset", "r2"), report.equation.cross_validated["loo_dataset"]["r2"]
         )
         self.assertEqual(
-            comparison.notes,
+            comparison.notes[2:],
             (
                 "analytic baseline skipped: the corpus has no min_workers, pool_batches; "
                 "re-assemble it with FlexFL's scripts/assemble_meta_dataset.py",
@@ -500,7 +503,7 @@ class RunBaselinesExtrapolationTest(unittest.TestCase):
             comparison = run_baselines(path, self.schema, TINY, extrapolation=True)
             frame = load(path, self.schema, extra_columns=ANALYTIC_COLUMNS, label_columns=("strategy",))
         table = comparison.table
-        self.assertEqual(comparison.notes, ())
+        self.assertEqual([note.split(":")[0] for note in comparison.notes], [TWIN_MEAN, WORKER_LINE])
         for model in (ORACLE, PREDICTED):
             self.assertEqual(
                 set(table.filter(pl.col("model") == model)["protocol"]),
