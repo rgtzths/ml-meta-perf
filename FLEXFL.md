@@ -206,6 +206,30 @@ is `not computable` when the value could not be computed (for a P4 share: a term
 or cells (P2) with a non-finite value were left out, joined by `; ` when both apply. Time and byte differences
 are on the log1p scale; mape is a fraction.
 
+## FiCloud 2025 equations
+
+`python -m ml_meta_perf.ficloud_equations` scores the six equations of the FiCloud 2025 paper
+(`teixeira2025learninghow`) on a FlexFL corpus and writes `ficloud_scores.csv` and
+`ficloud_notes.txt` to `--output`. The notes file lists skipped protocols, one per line, and is
+empty when every protocol applies. The pymfe features the corpus lacks (`nr_cor_attr`, `nr_norm`,
+`class_ent`, `eq_num_attr`, `gravity`, `nr_outliers`, `ns_ratio` and `nr_attr`) come from
+`--meta-features`, one row per dataset, written by
+`meta_dataset_pipeline/exp_stage_ficloud_features.py` (it needs the `meta-dataset` extra).
+
+- `published`: the paper's weights, never clipped. `refit`: the same terms with their weights
+  refit by least squares on each training fold, held-out predictions clipped to the fold's range.
+- Rows: the MCC and epoch equations score classification runs only, MCC ones only where
+  `main_metric` is `mcc`; the time equations score classification runs and, separately, all runs.
+  The equations with FL features score Decentralized runs only.
+- Scales: `raw` for every target and `log1p` for `total_time_s`, with predictions floored at 0 s
+  first (`n_floored`). `x7` is scored as pymfe's proportion and as a pair count.
+- Protocols: `in_sample`, `loo_dataset`, `loo_model`, `extrapolate_workers` and
+  `loo_distribution`.
+
+The run stops on a corpus that mixes early-stopping rules, a side table that repeats a dataset
+or names one absent from the corpus, and a scored target that is missing, non-finite or, for
+`total_time_s`, negative.
+
 ## Commands
 
 ```bash
@@ -227,6 +251,12 @@ ml-meta-perf-search --target total_time_s --log-target --data meta_dataset.csv -
 # the practice diagnostics over the tables of earlier fits; writes practices.csv (one row per
 # practice) and practices_detail.csv (every number with its source) under results/flexfl/
 ml-meta-perf-practices --data meta_dataset.csv --tables results/flexfl
+
+# the FiCloud 2025 equations; the first command needs the meta-dataset extra
+python meta_dataset_pipeline/exp_stage_ficloud_features.py --data-root <FlexFL data folder> \
+  --output features.csv <classification dataset names>
+python -m ml_meta_perf.ficloud_equations --corpus meta_dataset.csv --meta-features features.csv \
+  --output results/ficloud
 ```
 
 `term_effects.csv` has a `group` column (`dataset`, `architecture`, `fl_config`, `federation` or `mixed`),

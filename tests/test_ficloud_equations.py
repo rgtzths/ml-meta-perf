@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import itertools
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ SIDE = {
               "nr_norm": 2.0, "nr_outliers": 17.0, "ns_ratio": 930.0},
 }  # fmt: skip
 SHAPES = {"clf_a": (38474, 8, 2), "clf_b": (7608, 20, 3), "reg_a": (4177, 7, 1)}
+STAGE_SCRIPT = Path(__file__).resolve().parents[1] / "meta_dataset_pipeline" / "exp_stage_ficloud_features.py"
 
 
 def _paper(name: str, x: dict[str, float]) -> float:
@@ -86,6 +88,32 @@ class TranscriptionTest(unittest.TestCase):
             with self.subTest(equation.name):
                 self.assertAlmostEqual(float(equation.published(arrays)[0]), _paper(equation.name, x), places=9)
 
+    def test_each_equation_has_the_published_additive_terms(self) -> None:
+        x = {"x2": 8.0, "x3": 2.0, "x7": 0.0714, "x8": 1.0, "x9": 0.5, "x11": 0.9, "x12": 12.0, "x13": 0.25,
+             "x14": 4.0, "x15": 5.0, "x16": 52.0, "le": 3.0, "bs": 512.0, "lr": 0.001}  # fmt: skip
+        factor = x["x12"] + x["x13"] + x["x8"] - 2.88
+        expected = {
+            "eq:linear_mcc": [1.0, x["x9"]],
+            "eq:linear_exec": [x["x14"]],
+            "eq:linear_n_epochs": [x["x3"] * x["x13"], x["x3"] * x["x8"] * x["x16"]],
+            "eq:linear_fl_mcc": [
+                x["x8"],
+                1 / (0.948 + x["x7"] + 1 / (x["le"] * (x["lr"] * x["x14"] * x["x15"] + 0.112))),
+            ],
+            "eq:linear_fl_exec": [
+                x["x14"] * x["le"] / (x["bs"] + 31.9 * (-1 + 0.177 / (x["lr"] * x["x3"] ** 2)) ** 2),
+                x["x14"],
+            ],
+            "eq:linear_fl_n_epochs": [
+                x["x11"] * x["x7"] * (3.27 * x["lr"] * 10**3 + x["x2"]) * factor,
+                factor / (x["x14"] * x["lr"] + 0.226),
+            ],
+        }  # fmt: skip
+        arrays = {name: np.array([value]) for name, value in x.items()}
+        for equation in EQUATIONS:
+            with self.subTest(equation.name):
+                np.testing.assert_allclose(equation.basis(arrays)[0], expected[equation.name])
+
     def test_a_non_finite_term_is_an_error(self) -> None:
         mcc = next(equation for equation in EQUATIONS if equation.name == "eq:linear_fl_mcc")
         x = {name: np.array([1.0]) for name in ("x7", "x8", "x14", "x15", "lr")} | {"le": np.array([0.0])}
@@ -140,6 +168,27 @@ class ScopeTest(unittest.TestCase):
                 self.assertEqual(found.keys(), scopes.keys())
                 for label, rows in scopes.items():
                     np.testing.assert_array_equal(found[label], rows)
+
+    def test_mcc_equations_skip_classification_runs_scored_by_another_metric(self) -> None:
+        frame = self.frame.with_columns(
+            pl.when(pl.col("dataset") == "clf_b")
+            .then(pl.lit("accuracy"))
+            .otherwise(pl.col("main_metric"))
+            .alias("main_metric")
+        )
+        clf_a = (frame["dataset"] == "clf_a").to_numpy()
+        classification = (frame["task"] == "classification").to_numpy()
+        decentralized = frame["fl_algo"].str.starts_with("Decentralized").to_numpy()
+        expected = {
+            "eq:linear_mcc": clf_a,
+            "eq:linear_fl_mcc": clf_a & decentralized,
+            "eq:linear_n_epochs": classification,
+            "eq:linear_fl_n_epochs": classification & decentralized,
+        }
+        for name, rows in expected.items():
+            with self.subTest(name):
+                (scope,) = ficloud.scopes(self.by_name[name], frame)
+                np.testing.assert_array_equal(scope.rows, rows)
 
     def test_corpus_columns_map_to_the_paper_features(self) -> None:
         frame = pl.DataFrame({"n_samples": [1000], "n_features": [40], "n_classes": [3], "local_epochs": [4],
@@ -260,6 +309,83 @@ class RunTest(unittest.TestCase):
             for scale, mae in expected.items():
                 self.assertAlmostEqual(found[scale], mae, msg=f"{name} {variant} {scale}")
 
+    def test_refit_held_out_scores_match_a_per_fold_fit_clipped_to_the_training_range(self) -> None:
+        scale = pl.col("dataset").replace_strict({"clf_a": 0.01, "clf_b": 0.5, "reg_a": 2.0})
+        frame = _corpus().with_columns((pl.col("n_samples") / pl.col("n_features") * scale).alias("total_time_s"))
+        exec_equation = next(equation for equation in EQUATIONS if equation.name == "eq:linear_exec")
+        (_, every) = ficloud.scopes(exec_equation, frame)
+        table, _ = ficloud.score_equation(exec_equation, frame, every, None)
+        x14 = (frame["n_samples"] / frame["n_features"]).to_numpy()
+        truth = frame["total_time_s"].to_numpy()
+        datasets = frame["dataset"].to_numpy()
+        predicted, unclipped = np.empty_like(truth), np.empty_like(truth)
+        for dataset in np.unique(datasets):
+            test, train = datasets == dataset, datasets != dataset
+            weight = np.linalg.lstsq(x14[train, None], truth[train], rcond=None)[0][0]
+            unclipped[test] = weight * x14[test]
+            predicted[test] = np.clip(unclipped[test], truth[train].min(), truth[train].max())
+        mae = pl.DataFrame(table).filter(
+            (pl.col("variant") == "refit") & (pl.col("protocol") == "loo_dataset") & (pl.col("scale") == "raw")
+        )["mae"].item()  # fmt: skip
+        self.assertAlmostEqual(mae, float(np.mean(np.abs(truth - predicted))))
+        self.assertNotAlmostEqual(mae, float(np.mean(np.abs(truth - unclipped))))
+
+    def test_x7_pair_count_rows_score_the_pair_count(self) -> None:
+        frame = _corpus()
+        with tempfile.TemporaryDirectory() as folder:
+            corpus, side = _write(Path(folder), frame, SIDE)
+            table, _ = ficloud.run(corpus, side)
+        rows = frame.filter(
+            (pl.col("task") == "classification") & pl.col("fl_algo").str.starts_with("Decentralized")
+        ).join(pl.DataFrame([{"dataset": name, **values} for name, values in SIDE.items()]), on="dataset")  # fmt: skip
+        attributes = rows["nr_attr"].to_numpy()
+        x14 = (rows["n_samples"] / rows["n_features"]).to_numpy()
+        le, lr = rows["local_epochs"].to_numpy().astype(np.float64), rows["learning_rate"].to_numpy()
+        found = {}
+        for label, x7 in ((X7_PROPORTION, rows["nr_cor_attr"].to_numpy()),
+                          (X7_COUNT, rows["nr_cor_attr"].to_numpy() * attributes * (attributes - 1) / 2)):  # fmt: skip
+            predicted = -0.0263 * rows["nr_norm"].to_numpy() + 1 / (
+                0.948 + x7 + 1 / (le * (lr * x14 * rows["nr_outliers"].to_numpy() + 0.112))
+            )
+            found[label] = table.filter(
+                (pl.col("equation") == "eq:linear_fl_mcc") & (pl.col("variant") == "published")
+                & (pl.col("protocol") == "in_sample") & (pl.col("x7") == label)
+            )["mae"].item()  # fmt: skip
+            expected = float(np.mean(np.abs(rows["performance"].to_numpy() - predicted)))
+            self.assertAlmostEqual(found[label], expected, msg=label)
+        self.assertNotAlmostEqual(found[X7_PROPORTION], found[X7_COUNT])
+
+    def test_a_corpus_mixing_early_stop_rules_is_an_error(self) -> None:
+        frame = _corpus().with_columns(
+            pl.lit("validation_loss").alias("early_stop_on"),
+            (pl.col("num_workers") > 20).cast(pl.Int64).alias("min_epochs"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            corpus, side = _write(Path(folder), frame, SIDE)
+            with self.assertRaisesRegex(ValueError, "mixes early-stop rules"):
+                ficloud.load_corpus(corpus, side)
+            corpus, side = _write(Path(folder), frame.with_columns(pl.lit(1).alias("min_epochs")), SIDE)
+            self.assertIn("min_epochs", ficloud.load_corpus(corpus, side).columns)
+
+    def test_a_repeated_side_table_dataset_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            corpus, side = _write(Path(folder), _corpus(), SIDE)
+            side_frame = pl.read_csv(side)
+            pl.concat([side_frame, side_frame.filter(pl.col("dataset") == "clf_a")]).write_csv(side)
+            with self.assertRaisesRegex(ValueError, "repeat datasets: \\['clf_a'\\]"):
+                ficloud.load_corpus(corpus, side)
+
+    def test_missing_or_negative_targets_are_an_error(self) -> None:
+        cases = {
+            "total_time_s": pl.when(pl.col("dataset") == "clf_a").then(-1.0).otherwise(pl.col("total_time_s")),
+            "performance": pl.when(pl.col("dataset") == "clf_b").then(None).otherwise(pl.col("performance")),
+        }
+        for column, value in cases.items():
+            with self.subTest(column), tempfile.TemporaryDirectory() as folder:
+                corpus, side = _write(Path(folder), _corpus().with_columns(value.alias(column)), SIDE)
+                with self.assertRaisesRegex(ValueError, f"{column} has missing, non-finite or negative values"):
+                    ficloud.run(corpus, side)
+
     def test_side_table_dataset_missing_from_the_corpus_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             corpus, side = _write(Path(folder), _corpus(), SIDE | {"clf_z": SIDE["clf_a"]})
@@ -273,6 +399,29 @@ class RunTest(unittest.TestCase):
             ficloud.main(["--corpus", str(corpus), "--meta-features", str(side), "--output", str(output)])
             self.assertTrue((output / "ficloud_scores.csv").is_file())
             self.assertEqual((output / "ficloud_notes.txt").read_text(), "")
+
+
+class StageScriptTest(unittest.TestCase):
+    def test_load_dataset_concatenates_numeric_and_object_splits(self) -> None:
+        spec = importlib.util.spec_from_file_location("exp_stage_ficloud_features", STAGE_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        splits = {
+            "train": np.array([[1.0, 2.0], [3.0, 4.0]]),
+            "val": np.array([[5, 6.5]], dtype=object),
+            "test": np.array([[7.0, 8.0]]),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for index, (split, x) in enumerate(splits.items()):
+                np.save(Path(folder) / f"x_{split}.npy", x, allow_pickle=True)
+                np.save(Path(folder) / f"y_{split}.npy", np.arange(len(x)) + 10 * index)
+            self.assertTrue(stage._object_array(Path(folder) / "x_val.npy"))
+            self.assertFalse(stage._object_array(Path(folder) / "x_train.npy"))
+            x, y = stage.load_dataset(Path(folder))
+        self.assertEqual(x.dtype, np.float64)
+        np.testing.assert_array_equal(x, [[1.0, 2.0], [3.0, 4.0], [5.0, 6.5], [7.0, 8.0]])
+        np.testing.assert_array_equal(y, [0, 1, 10, 20])
 
 
 if __name__ == "__main__":

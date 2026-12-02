@@ -39,6 +39,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from ml_meta_perf.data import FLEXFL_EARLY_STOP_RULE_COLUMNS
 from ml_meta_perf.flexfl_baselines import (
     IN_SAMPLE,
     POOLED_DISTRIBUTION,
@@ -239,7 +240,10 @@ def score_equation(
 ) -> tuple[list[dict[str, object]], list[str]]:
     """Every protocol's published and refit scores on ``scope``'s rows, on each scale."""
     rows = frame.filter(pl.Series(scope.rows))
-    truth = rows[TARGET_COLUMNS[equation.target]].cast(pl.Float64).to_numpy()
+    column = TARGET_COLUMNS[equation.target]
+    truth = rows[column].cast(pl.Float64).to_numpy()
+    if not np.isfinite(truth).all() or (equation.target == TIME and (truth < 0).any()):
+        raise ValueError(f"{equation.name} on {scope.label}: {column} has missing, non-finite or negative values")
     basis = equation.basis(inputs(rows, x7 or X7_PROPORTION))
     published = basis @ np.asarray(equation.weights)
     fit_predict = refit(basis, truth)
@@ -272,12 +276,20 @@ def score_equation(
 
 
 def load_corpus(corpus: Path, meta_features: Path) -> pl.DataFrame:
-    frame = pl.read_csv(corpus, columns=list(CORPUS_COLUMNS), infer_schema_length=None)
+    rules = [column for column in FLEXFL_EARLY_STOP_RULE_COLUMNS if column in pl.read_csv(corpus, n_rows=0).columns]
+    frame = pl.read_csv(corpus, columns=[*CORPUS_COLUMNS, *rules], infer_schema_length=None)
+    if rules:
+        found = sorted(str(rule) for rule in frame.select(rules).unique().iter_rows())
+        if len(found) > 1:
+            raise ValueError(f"{corpus} mixes early-stop rules {', '.join(found)}; score runs of one rule at a time")
     side = pl.read_csv(meta_features)
     unknown = sorted(set(side["dataset"]) - set(frame["dataset"]))
     if unknown:
         raise ValueError(f"meta-features for datasets absent from the corpus: {unknown}")
-    return frame.join(side, on="dataset", how="left")
+    repeated = sorted(set(side.filter(pl.col("dataset").is_duplicated())["dataset"]))
+    if repeated:
+        raise ValueError(f"meta-features repeat datasets: {repeated}")
+    return frame.join(side, on="dataset", how="left", validate="m:1")
 
 
 def run(corpus: Path, meta_features: Path) -> tuple[pl.DataFrame, list[str]]:

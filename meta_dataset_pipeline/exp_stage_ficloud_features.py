@@ -12,8 +12,6 @@ from pathlib import Path
 
 import numpy as np
 
-from utils.dataset_utils import dataset_description_header, describe_dataset_using_pymfe
-
 SPLITS = ("train", "val", "test")
 
 
@@ -40,6 +38,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True, help="CSV to write")
     parser.add_argument("datasets", nargs="+", help="FlexFL dataset names, as in the corpus `dataset` column")
     arguments = parser.parse_args()
+
+    from utils.dataset_utils import dataset_description_header, describe_dataset_using_pymfe
 
     rows = []
     for name in arguments.datasets:
