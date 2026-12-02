@@ -309,6 +309,7 @@ class TestFlexFLOutputs(unittest.TestCase):
                 baselines=False,
                 extrapolation=False,
                 tune_boosting=False,
+                no_tables=False,
             )
             with mock.patch.object(cli, "run_flexfl", return_value=report) as fitted:
                 cli._run_flexfl_cli(arguments)

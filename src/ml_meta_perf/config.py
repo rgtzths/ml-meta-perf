@@ -119,8 +119,13 @@ class BoostingTuningConfig:
     def __post_init__(self) -> None:
         for name in ("n_estimators", "learning_rate", "max_depth"):
             values = getattr(self, name)
+            counts = name != "learning_rate"
+            if counts and any(isinstance(value, bool) or not isinstance(value, int) for value in values):
+                raise ValueError(f"{name} must hold whole numbers, got {values}")
             if not values or any(value <= 0 for value in values):
                 raise ValueError(f"{name} needs at least one positive value, got {values}")
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError(f"{name} must be finite, got {values}")
             if any(later <= earlier for earlier, later in itertools.pairwise(values)):
                 raise ValueError(f"{name} must be strictly increasing, got {values}")
         if not math.isfinite(self.worker_cut):
@@ -245,9 +250,9 @@ def parse_config(payload: dict[str, Any]) -> StudyConfig:
             band=float(sweep["band"]),
         ),
         boosting_tuning=BoostingTuningConfig(
-            n_estimators=tuple(int(value) for value in tuning["n_estimators"]),
+            n_estimators=tuple(tuning["n_estimators"]),
             learning_rate=tuple(float(value) for value in tuning["learning_rate"]),
-            max_depth=tuple(int(value) for value in tuning["max_depth"]),
+            max_depth=tuple(tuning["max_depth"]),
             worker_cut=float(tuning["worker_cut"]),
         ),
     )

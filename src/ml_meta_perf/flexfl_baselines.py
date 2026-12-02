@@ -311,15 +311,23 @@ class TunedChoice:
 
 
 def _staged(
-    design: np.ndarray, truth: np.ndarray, fold: Fold, stages: int, learning_rate: float, max_depth: int
+    design: np.ndarray, truth: np.ndarray, fold: Fold, counts: tuple[int, ...], learning_rate: float, max_depth: int
 ) -> np.ndarray:
-    """``fold``'s test predictions after every stage up to ``stages``, one row per stage, clipped to
-    its training range."""
+    """``fold``'s test predictions after each of the increasing stage ``counts``, one row per count,
+    clipped to its training range."""
     model = GradientBoostingRegressor(
-        n_estimators=stages, learning_rate=learning_rate, max_depth=max_depth, random_state=SEED
+        n_estimators=max(counts), learning_rate=learning_rate, max_depth=max_depth, random_state=SEED
     )
     model.fit(design[fold.train], truth[fold.train])
-    staged = np.asarray(list(model.staged_predict(design[fold.test])), dtype=np.float64)
+    kept = set(counts)
+    staged = np.asarray(
+        [
+            predicted
+            for stage, predicted in enumerate(model.staged_predict(design[fold.test]), start=1)
+            if stage in kept
+        ],
+        dtype=np.float64,
+    )
     return np.clip(staged, float(truth[fold.train].min()), float(truth[fold.train].max()))
 
 
@@ -337,12 +345,12 @@ def tune_boosting(
     rate, then the shallower depth."""
     if not inner:
         raise ValueError("tuning needs at least one inner fold")
-    stages = max(tuning.n_estimators)
+    counts = tuning.n_estimators
     pairs = [(rate, depth) for rate in tuning.learning_rate for depth in tuning.max_depth]
     staged = [
         np.asarray(block)
         for block in Parallel(n_jobs=jobs)(
-            delayed(_staged)(design, truth, fold, stages, rate, depth) for rate, depth in pairs for fold in inner
+            delayed(_staged)(design, truth, fold, counts, rate, depth) for rate, depth in pairs for fold in inner
         )
     ]
     observed = np.concatenate([truth[fold.test] for fold in inner])
@@ -351,8 +359,8 @@ def tune_boosting(
         for index, pair in enumerate(pairs)
     }
     candidates = [
-        ((count, rate, depth), float(r2_score(observed, pooled[rate, depth][count - 1])))
-        for count in tuning.n_estimators
+        ((count, rate, depth), float(r2_score(observed, pooled[rate, depth][index])))
+        for index, count in enumerate(counts)
         for rate, depth in pairs
     ]
     return max(candidates, key=lambda candidate: candidate[1])

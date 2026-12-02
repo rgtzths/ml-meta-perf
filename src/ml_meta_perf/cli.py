@@ -306,11 +306,12 @@ def _run_flexfl_cli(arguments: Namespace) -> int:
         (destination / "equation.txt").write_text(
             equation_text(report.equation.equation, schema.label) + "\n", encoding="utf-8"
         )
-        report.equation.curve.write_csv(destination / "curve.csv")
-        report.effects.write_csv(destination / "term_effects.csv")
-        report.shares.write_csv(destination / "group_shares.csv")
-        report.terms.write_csv(destination / "term_frequency.csv")
-        report.features.write_csv(destination / "feature_evidence.csv")
+        if not arguments.no_tables:
+            report.equation.curve.write_csv(destination / "curve.csv")
+            report.effects.write_csv(destination / "term_effects.csv")
+            report.shares.write_csv(destination / "group_shares.csv")
+            report.terms.write_csv(destination / "term_frequency.csv")
+            report.features.write_csv(destination / "feature_evidence.csv")
         print(f"\nequation written to {destination}")
     if arguments.baselines or arguments.extrapolation or arguments.tune_boosting:
         comparison = run_baselines(
@@ -331,12 +332,15 @@ def _run_flexfl_cli(arguments: Namespace) -> int:
             _show(comparison.table)
         if arguments.output:
             folder = Path(arguments.output) / "flexfl" / schema.slug
-            comparison.table.write_csv(folder / "baseline_comparison.csv")
             notes = "".join(f"{note}\n" for note in comparison.notes)
             (folder / "baseline_notes.txt").write_text(notes, encoding="utf-8")
-            if comparison.tuning is not None:
-                comparison.tuning.write_csv(folder / "baseline_tuning.csv")
-            print(f"\nbaselines written to {folder / 'baseline_comparison.csv'}")
+            if not arguments.no_tables:
+                comparison.table.write_csv(folder / "baseline_comparison.csv")
+                if comparison.tuning is not None:
+                    comparison.tuning.write_csv(folder / "baseline_tuning.csv")
+                else:
+                    (folder / "baseline_tuning.csv").unlink(missing_ok=True)
+                print(f"\nbaselines written to {folder / 'baseline_comparison.csv'}")
     print(f"\ncompleted in {time.perf_counter() - started:.1f}s")
     return 0
 

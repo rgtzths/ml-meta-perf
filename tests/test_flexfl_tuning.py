@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -14,12 +16,14 @@ import numpy as np
 import polars as pl
 from sklearn.ensemble import GradientBoostingRegressor
 
-from ml_meta_perf import cli, experiment
-from ml_meta_perf.config import BoostingTuningConfig, load_config
+from ml_meta_perf import cli, experiment, flexfl_baselines
+from ml_meta_perf.config import DEFAULT_CONFIG_PATH, BoostingTuningConfig, load_config, parse_config
 from ml_meta_perf.data import columns_as_arrays, flexfl_schema, groups, load, target
 from ml_meta_perf.flexfl_baselines import (
     ANALYTIC_COLUMNS,
     TUNED,
+    WORKER_TEST_RANGE,
+    WORKER_TRAIN_MAX,
     BaselineComparison,
     Fold,
     TunedChoice,
@@ -150,6 +154,44 @@ class TuneBoostingTest(unittest.TestCase):
         inner = inner_groups(labels, np.ones(truth.shape[0], dtype=bool))
         self.assertEqual(tune_boosting(design, truth, inner, GRID), ((2, 0.1, 1), 0.0))
 
+    def test_ties_rank_stages_before_the_learning_rate_and_the_rate_before_the_depth(self) -> None:
+        design, truth, labels = synthetic()
+        inner = inner_groups(labels, np.ones(truth.shape[0], dtype=bool))
+
+        def code(count: int, rate: float, depth: int) -> float:
+            return count * 1000.0 + depth * 100.0 + rate * 10.0
+
+        def staged(
+            _design: np.ndarray, _truth: np.ndarray, fold: Fold, counts: tuple[int, ...], rate: float, depth: int
+        ) -> np.ndarray:
+            return np.array([np.full(int(fold.test.sum()), code(count, rate, depth)) for count in counts])
+
+        for tied, winner in (
+            (((2, 0.5, 1), (5, 0.1, 1)), (2, 0.5, 1)),
+            (((2, 0.1, 2), (2, 0.5, 1)), (2, 0.1, 2)),
+        ):
+            scores = {code(*point): 0.9 for point in tied}
+
+            def scorer(_observed: np.ndarray, predicted: np.ndarray, scores: dict[float, float] = scores) -> float:
+                return scores.get(float(predicted[0]), 0.0)
+
+            with (
+                self.subTest(tied=tied),
+                mock.patch.object(flexfl_baselines, "_staged", staged),
+                mock.patch.object(flexfl_baselines, "r2_score", scorer),
+            ):
+                self.assertEqual(tune_boosting(design, truth, inner, GRID), (winner, 0.9))
+
+    def test_only_the_grid_stage_counts_are_kept(self) -> None:
+        design, truth, labels = synthetic()
+        (fold, *_) = inner_groups(labels, np.ones(truth.shape[0], dtype=bool))
+        staged = flexfl_baselines._staged(design, truth, fold, (2, 5), 0.1, 1)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(staged.shape, (2, int(fold.test.sum())))
+        model = GradientBoostingRegressor(n_estimators=5, learning_rate=0.1, max_depth=1, random_state=SEED)
+        every = list(model.fit(design[fold.train], truth[fold.train]).staged_predict(design[fold.test]))
+        low, high = truth[fold.train].min(), truth[fold.train].max()
+        np.testing.assert_array_equal(staged, np.clip(np.array([every[1], every[4]]), low, high))
+
     def test_inner_predictions_are_clipped_to_the_inner_training_range(self) -> None:
         corners = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])
         design = np.repeat(corners, 5, axis=0)
@@ -250,6 +292,72 @@ class RunBaselinesTuningTest(unittest.TestCase):
         in_sample = tuned.table.filter((pl.col("model") == TUNED) & (pl.col("protocol") == "in_sample"))
         self.assertAlmostEqual(in_sample["r2"][0], expected, places=12)
 
+    def test_the_tuned_held_out_rows_score_an_independent_nested_fit(self) -> None:
+        tuned = run_baselines(self.path, self.schema, TINY, report=self.report, extrapolation=True, tuning=GRID)
+        frame = load(self.path, self.schema, extra_columns=ANALYTIC_COLUMNS, label_columns=("strategy",))
+        truth = target(frame, self.schema)
+        features = columns_as_arrays(frame, self.report.schema.features)
+        design = np.column_stack([features[name] for name in self.report.schema.features])
+
+        def nested(train: np.ndarray, test: np.ndarray, inner: tuple[Fold, ...], clip: bool) -> np.ndarray:
+            (count, rate, depth), _ = tune_boosting(design, truth, inner, GRID)
+            model = GradientBoostingRegressor(
+                n_estimators=count, learning_rate=rate, max_depth=depth, random_state=SEED
+            )
+            predicted = np.asarray(model.fit(design[train], truth[train]).predict(design[test]))
+            return np.clip(predicted, truth[train].min(), truth[train].max()) if clip else predicted
+
+        algorithms = groups(frame, self.schema.model_column)
+        by_algorithm = np.full_like(truth, np.nan)
+        for name in np.unique(algorithms):
+            test = algorithms == name
+            by_algorithm[test] = nested(~test, test, inner_groups(algorithms, ~test), clip=True)
+        workers = frame["num_workers"].to_numpy().astype(np.float64)
+        low, high = WORKER_TEST_RANGE
+        train, test = workers <= WORKER_TRAIN_MAX, (workers >= low) & (workers <= high)
+        unclipped = nested(train, test, inner_workers(workers, GRID.worker_cut, train), clip=False)
+        for protocol, observed, predicted in (
+            ("loo_model", truth, by_algorithm),
+            ("extrapolate_workers_unclipped", truth[test], unclipped),
+        ):
+            expected = score(observed, predicted)
+            row = tuned.table.filter((pl.col("model") == TUNED) & (pl.col("protocol") == protocol)).row(0, named=True)
+            with self.subTest(protocol=protocol):
+                self.assertAlmostEqual(row["r2"], expected.r2, places=12)
+                self.assertAlmostEqual(row["mae"], expected.mae, places=12)
+
+    def test_run_baselines_hands_the_jobs_to_every_inner_fit(self) -> None:
+        seen: list[int] = []
+        parallel = flexfl_baselines.Parallel
+
+        def recording(n_jobs: int) -> object:
+            seen.append(n_jobs)
+            return parallel(n_jobs=1)
+
+        with mock.patch.object(flexfl_baselines, "Parallel", recording):
+            run_baselines(self.path, self.schema, TINY, report=self.report, tuning=GRID, jobs=3)
+        self.assertGreater(len(seen), 1)
+        self.assertEqual(set(seen), {3})
+
+    def test_equally_named_folds_of_two_splits_are_fitted_separately(self) -> None:
+        rows = int(self.report.equation.in_sample["n"])
+        names = np.array(["x", "y", "z"])
+        thirds, shifted = names[np.arange(rows) % 3], names[(np.arange(rows) + 1) % 3]
+        splits = {"by_third": thirds, "shifted": shifted}
+        both = run_baselines(self.path, self.schema, TINY, report=self.report, splits=splits, tuning=GRID)
+        alone = run_baselines(
+            self.path, self.schema, TINY, report=self.report, splits={"shifted": shifted}, tuning=GRID
+        )
+        log = both.tuning
+        assert log is not None
+        self.assertEqual(log.filter(pl.col("protocol") == "shifted")["reused_from"].to_list(), ["", "", ""])
+
+        def tuned_scores(comparison: BaselineComparison) -> tuple[object, ...]:
+            rows = comparison.table.filter((pl.col("model") == TUNED) & (pl.col("protocol") == "shifted"))
+            return rows.select("r2", "mae").row(0)
+
+        self.assertEqual(tuned_scores(both), tuned_scores(alone))
+
     def test_an_extra_split_tunes_on_its_own_labels(self) -> None:
         rows = int(self.report.equation.in_sample["n"])
         thirds = np.array(["x", "y", "z"])[np.arange(rows) % 3]
@@ -299,6 +407,25 @@ class TuningCliTest(unittest.TestCase):
             self.assertEqual(called.call_args.kwargs["tuning"], tuning)
             self.assertEqual(called.call_args.kwargs["jobs"], jobs)
 
+    def test_an_overridden_grid_is_forwarded_as_given(self) -> None:
+        comparison = BaselineComparison(pl.DataFrame({"model": ["mean"]}), ())
+        overrides = (
+            "--boosting_tuning.n_estimators",
+            "[3, 7]",
+            "--boosting_tuning.learning_rate",
+            "[0.2]",
+            "--boosting_tuning.max_depth",
+            "[4]",
+            "--boosting_tuning.worker_cut",
+            "12",
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(cli, "run_baselines", return_value=comparison) as called,
+        ):
+            self.run_cli("--tune-boosting", *overrides, out=Path(directory))
+        self.assertEqual(called.call_args.kwargs["tuning"], BoostingTuningConfig((3, 7), (0.2,), (4,), 12.0))
+
     def test_writes_the_tuning_table_beside_the_comparison(self) -> None:
         log = pl.DataFrame({"protocol": ["loo_model"], "n_estimators": [50]})
         comparison = BaselineComparison(pl.DataFrame({"model": ["mean"]}), (), log)
@@ -320,6 +447,31 @@ class TuningCliTest(unittest.TestCase):
         ):
             self.run_cli("--baselines", out=Path(directory))
             self.assertFalse((Path(directory) / "flexfl" / "comm_bytes_total" / "baseline_tuning.csv").exists())
+
+    def test_a_run_without_the_flag_removes_an_earlier_tuning_table(self) -> None:
+        log = pl.DataFrame({"protocol": ["loo_model"], "n_estimators": [50]})
+        tuned = BaselineComparison(pl.DataFrame({"model": ["mean"]}), (), log)
+        plain = BaselineComparison(pl.DataFrame({"model": ["mean"]}), ())
+        with tempfile.TemporaryDirectory() as directory:
+            for flag, comparison in (("--tune-boosting", tuned), ("--baselines", plain)):
+                with mock.patch.object(cli, "run_baselines", return_value=comparison):
+                    self.run_cli(flag, out=Path(directory))
+            folder = Path(directory) / "flexfl" / "comm_bytes_total"
+            self.assertTrue((folder / "baseline_comparison.csv").is_file())
+            self.assertFalse((folder / "baseline_tuning.csv").exists())
+
+    def test_no_tables_writes_the_equation_but_no_csv(self) -> None:
+        log = pl.DataFrame({"protocol": ["loo_model"], "n_estimators": [50]})
+        comparison = BaselineComparison(pl.DataFrame({"model": ["mean"]}), ("a note",), log)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(cli, "run_baselines", return_value=comparison),
+        ):
+            self.run_cli("--tune-boosting", "--no-tables", out=Path(directory))
+            folder = Path(directory) / "flexfl" / "comm_bytes_total"
+            self.assertEqual(
+                sorted(path.name for path in folder.iterdir()), ["baseline_notes.txt", "equation.json", "equation.txt"]
+            )
 
     def test_the_mcc_target_and_a_jobs_below_one_are_rejected(self) -> None:
         for argv, message in (
@@ -349,10 +501,27 @@ class BoostingTuningConfigTest(unittest.TestCase):
             ("learning_rate", (0.3, 0.1), "learning_rate must be strictly increasing"),
             ("max_depth", (0, 2), "max_depth needs at least one positive value"),
             ("worker_cut", float("nan"), "worker_cut must be finite"),
+            ("learning_rate", (0.0, 0.1), "learning_rate needs at least one positive value"),
+            ("learning_rate", (-0.1,), "learning_rate needs at least one positive value"),
+            ("learning_rate", (0.1, float("nan")), "learning_rate must be finite"),
+            ("learning_rate", (0.1, float("inf")), "learning_rate must be finite"),
+            ("n_estimators", (50.5,), "n_estimators must hold whole numbers"),
+            ("max_depth", (True, 3), "max_depth must hold whole numbers"),
         ):
             valid = BoostingTuningConfig((50,), (0.1,), (3,), 20.0)
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(field=field, values=values), self.assertRaisesRegex(ValueError, message):
                 dataclasses.replace(valid, **{field: values})
+
+    def test_the_study_file_may_not_hold_fractional_or_boolean_counts(self) -> None:
+        payload = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+        for field, values, message in (
+            ("n_estimators", [1.9, 100], "n_estimators must hold whole numbers"),
+            ("max_depth", [True, 3], "max_depth must hold whole numbers"),
+        ):
+            changed = copy.deepcopy(payload)
+            changed["boosting_tuning"][field] = values
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+                parse_config(changed)
 
 
 if __name__ == "__main__":

@@ -969,6 +969,25 @@ class TestGuards(PracticeTestCase):
         self.assertEqual(row["outcome"], NOT_TESTED)
         self.assertIn("not computable", row["reason"])
 
+    def test_a_dataset_without_communication_timings_is_dropped_from_the_size_correlations(self) -> None:
+        frame = corpus().with_columns(
+            pl.when(pl.col("dataset") == "d0")
+            .then(None)
+            .otherwise(pl.col("comm_time_total_s"))
+            .alias("comm_time_total_s")
+        )
+        _, detail = run(frame, self.tables(), practices_config(size_max_outcome=MET))
+        for quantity in (
+            "Spearman(per-dataset median log1p, total_parameters)",
+            "Spearman(per-dataset median log1p, n_samples)",
+        ):
+            with self.subTest(quantity=quantity):
+                row = detail_row(detail, "comm_time_total_s", quantity)
+                self.assertEqual(row["n"], len(PARAMETERS) - 1)
+                self.assertEqual(row["note"], "1 non-finite units dropped")
+        parameters = detail_row(detail, "comm_time_total_s", "Spearman(per-dataset median log1p, total_parameters)")
+        self.assertAlmostEqual(parameters["value"], 1.0, places=12)
+
     def test_non_finite_iid_rows_leave_a_split_without_enough_pairs(self) -> None:
         frame = corpus().with_columns(
             pl.when(

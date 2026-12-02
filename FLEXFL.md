@@ -179,6 +179,8 @@ It also writes `baseline_tuning.csv`: one row per protocol and fold with `target
 `refit_seconds`, `reused_from` and `corpus_sha256`. Protocols that share a fold share its fit:
 the later one names the earlier in `reused_from` and records zero seconds. `--jobs` runs the
 inner fits on that many processes; the choice does not depend on it.
+`--no-tables` skips every FlexFL CSV, this one included, and keeps the equation and the notes; a
+later run without `--tune-boosting` removes an earlier `baseline_tuning.csv`.
 
 ## Practice diagnostics
 
@@ -208,7 +210,8 @@ terms, each reselected in at least `effects.min_frequency` of the exclusions (P4
 variance in terms containing `total_parameters` to exceed that for `n_samples` by at least
 `flexfl_practices.size_share_gap` in each communication equation), and `qualified` otherwise, including a
 contradicted practice. A not-tested reason also names any observed criterion that failed. Spearman comparisons
-need at least `flexfl_practices.min_datasets` datasets. A comparison that cannot be computed (a constant
+need at least `flexfl_practices.min_datasets` datasets; P4's communication comparisons count only datasets
+with a finite median. A comparison that cannot be computed (a constant
 column, or no finite pair) is reported as `not computable`, and one with too few matched units as
 `too few matched units`.
 
@@ -226,8 +229,8 @@ source (`corpus`, the target's `feature_evidence.csv` or `term_frequency.csv`, o
 the outcome rests on; per-algorithm and descriptive rows are reported only. On equation rows, `decile_difference`
 holds when its sign is the expected one and `supported` when the feature also passes all four filters in a
 stable term; a feature shared by several parts appears once, with the parts in `note`. On corpus rows, `note`
-is `not computable` when the value could not be computed (for a P4 share: a term feature missing from the corpus, a non-finite value, an equation with no terms, or zero output variance) and `N non-finite units dropped` when pairs (P1, P3)
-or cells (P2) with a non-finite value were left out, joined by `; ` when both apply. Time and byte differences
+is `not computable` when the value could not be computed (for a P4 share: a term feature missing from the corpus, a non-finite value, an equation with no terms, or zero output variance) and `N non-finite units dropped` when pairs (P1, P3),
+cells (P2) or datasets (P4) with a non-finite value were left out, joined by `; ` when both apply. Time and byte differences
 are on the log1p scale; mape is a fraction.
 
 ## Commands
