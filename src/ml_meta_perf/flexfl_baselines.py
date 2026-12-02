@@ -534,7 +534,7 @@ def lookup_rows(
     if distribution and CELL_COLUMN not in frame.columns:
         notes.append(f"{TWIN_MEAN} skipped: the corpus has no {CELL_COLUMN} column")
     elif distribution:
-        cell = frame[CELL_COLUMN].fill_null("").to_numpy().astype(str)
+        cell = frame[CELL_COLUMN].fill_null("").str.strip_chars().to_numpy().astype(str)
         missing: list[int] = []
         cells = np.where(cell == "", -1, group_codes(cell, dataset, algorithm))
         twins = fold_twin_mean(cells, truth, missing)
@@ -554,7 +554,7 @@ def lookup_rows(
     if workers and DISTRIBUTION_COLUMN not in frame.columns:
         notes.append(f"{WORKER_LINE} skipped: the corpus has no {DISTRIBUTION_COLUMN} column")
     elif workers:
-        strategy = frame[DISTRIBUTION_COLUMN].fill_null("").to_numpy().astype(str)
+        strategy = frame[DISTRIBUTION_COLUMN].fill_null("").str.strip_chars().to_numpy().astype(str)
         pool = frame[WORKER_COLUMN].to_numpy().astype(np.float64)
         fallbacks: list[tuple[int, int]] = []
         placeable = (strategy != "") & (pool > 0)

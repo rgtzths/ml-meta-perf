@@ -58,6 +58,14 @@ class TwinMeanTest(unittest.TestCase):
         np.testing.assert_allclose(predicted, [2.0, 104.0 / 3.0])
         self.assertEqual(fallbacks, [1])
 
+    def test_cells_that_are_all_missing_give_every_run_the_fold_mean(self) -> None:
+        truth = np.array([1.0, 3.0, 5.0, 7.0])
+        train = np.arange(4) < 2
+        fallbacks: list[int] = []
+        predicted = fold_twin_mean(np.full(4, -1), truth, fallbacks)(train, ~train)
+        np.testing.assert_allclose(predicted, [2.0, 2.0])
+        self.assertEqual(fallbacks, [2])
+
 
 class LookupRowsTest(unittest.TestCase):
     def test_the_twin_mean_keeps_the_cells_of_one_dataset_and_algorithm_apart(self) -> None:
@@ -79,12 +87,12 @@ class LookupRowsTest(unittest.TestCase):
         self.assertAlmostEqual(cell(table, TWIN_MEAN, "loo_distribution", "mae"), 5.5, places=12)
         self.assertEqual(notes, [])
 
-    def test_a_null_combo_falls_back_to_the_fold_mean_with_a_note(self) -> None:
+    def test_the_twin_mean_keeps_the_algorithms_of_one_cell_apart(self) -> None:
         frame = pl.DataFrame(
             {
-                "combo": ["a", "a", "a", None, None, None],
+                "combo": ["a"] * 6,
                 "dataset": ["d"] * 6,
-                "fl_algo": ["CentralizedSync"] * 6,
+                "fl_algo": ["CentralizedSync"] * 3 + ["CentralizedAsync"] * 3,
                 "strategy": list(STRATEGIES) * 2,
                 "num_workers": [6.0] * 6,
             }
@@ -93,45 +101,68 @@ class LookupRowsTest(unittest.TestCase):
         protocols, _ = extrapolation_protocols(frame)
         notes: list[str] = []
         table = pl.DataFrame(lookup_rows(frame, flexfl_schema("comm_bytes_total"), truth, protocols, notes))
-        self.assertAlmostEqual(cell(table, TWIN_MEAN, "loo_distribution", "mae"), 6.25, places=12)
-        self.assertEqual(
-            notes,
-            [
-                f"{TWIN_MEAN}: 3 held-out runs have no combo or no training run of their cell and get their "
-                "fold's training mean"
-            ],
-        )
+        self.assertAlmostEqual(cell(table, TWIN_MEAN, "loo_distribution", "mae"), 5.5, places=12)
+        self.assertEqual(notes, [])
 
-    def test_a_null_strategy_or_a_nonpositive_worker_count_falls_back_with_a_note(self) -> None:
+    def test_a_null_or_blank_combo_falls_back_to_the_fold_mean_with_a_note(self) -> None:
+        for blank in (None, "", "  "):
+            with self.subTest(combo=blank):
+                frame = pl.DataFrame(
+                    {
+                        "combo": ["a", "a", "a", blank, blank, blank],
+                        "dataset": ["d"] * 6,
+                        "fl_algo": ["CentralizedSync"] * 6,
+                        "strategy": list(STRATEGIES) * 2,
+                        "num_workers": [6.0] * 6,
+                    }
+                )
+                truth = np.array([1.0, 2.0, 3.0, 10.0, 20.0, 30.0])
+                protocols, _ = extrapolation_protocols(frame)
+                notes: list[str] = []
+                table = pl.DataFrame(lookup_rows(frame, flexfl_schema("comm_bytes_total"), truth, protocols, notes))
+                self.assertEqual(cell(table, TWIN_MEAN, "loo_distribution", "n"), 6)
+                self.assertAlmostEqual(cell(table, TWIN_MEAN, "loo_distribution", "mae"), 6.25, places=12)
+                self.assertEqual(
+                    notes,
+                    [
+                        f"{TWIN_MEAN}: 3 held-out runs have no combo or no training run of their cell and get "
+                        "their fold's training mean"
+                    ],
+                )
+
+    def test_a_null_or_blank_strategy_or_a_nonpositive_worker_count_falls_back_with_a_note(self) -> None:
         workers = np.array([6.0, 12.0, 0.0, 24.0, 36.0, 48.0])
-        frame = pl.DataFrame(
-            {
-                "combo": ["a", "b", "c", "d", "e", "f"],
-                "dataset": ["d"] * 6,
-                "fl_algo": ["CentralizedSync"] * 6,
-                "strategy": ["iid", "iid", "iid", None, "iid", None],
-                "num_workers": workers,
-            }
-        )
-        truth = 1.0 + 2.0 * np.log(np.where(workers > 0, workers, 1.0))
-        truth[2], truth[3] = 1000.0, 500.0
-        protocols, _ = extrapolation_protocols(frame)
-        notes: list[str] = []
-        table = pl.DataFrame(lookup_rows(frame, flexfl_schema("comm_bytes_total"), truth, protocols, notes))
-        fold_mean = float(truth[:4].mean())
-        self.assertAlmostEqual(
-            cell(table, WORKER_LINE, "extrapolate_workers_unclipped", "mae"),
-            abs(truth[5] - fold_mean) / 2.0,
-            places=12,
-        )
-        self.assertEqual(
-            notes,
-            [
-                f"{WORKER_LINE}: 0 held-out runs in groups with one training worker count get the group's "
-                "training mean, 1 with no strategy, a nonpositive num_workers or no training run in their group "
-                "the fold's training mean"
-            ],
-        )
+        for blank in (None, "", "  "):
+            with self.subTest(strategy=blank):
+                frame = pl.DataFrame(
+                    {
+                        "combo": ["a", "b", "c", "d", "e", "f"],
+                        "dataset": ["d"] * 6,
+                        "fl_algo": ["CentralizedSync"] * 6,
+                        "strategy": ["iid", "iid", "iid", blank, "iid", blank],
+                        "num_workers": workers,
+                    }
+                )
+                truth = 1.0 + 2.0 * np.log(np.where(workers > 0, workers, 1.0))
+                truth[2], truth[3] = 1000.0, 500.0
+                protocols, _ = extrapolation_protocols(frame)
+                notes: list[str] = []
+                table = pl.DataFrame(lookup_rows(frame, flexfl_schema("comm_bytes_total"), truth, protocols, notes))
+                fold_mean = float(truth[:4].mean())
+                self.assertEqual(cell(table, WORKER_LINE, "extrapolate_workers_unclipped", "n"), 2)
+                self.assertAlmostEqual(
+                    cell(table, WORKER_LINE, "extrapolate_workers_unclipped", "mae"),
+                    abs(truth[5] - fold_mean) / 2.0,
+                    places=12,
+                )
+                self.assertEqual(
+                    notes,
+                    [
+                        f"{WORKER_LINE}: 0 held-out runs in groups with one training worker count get the "
+                        "group's training mean, 1 with no strategy, a nonpositive num_workers or no training run "
+                        "in their group the fold's training mean"
+                    ],
+                )
 
 
 class WorkerLineTest(unittest.TestCase):
@@ -151,6 +182,34 @@ class WorkerLineTest(unittest.TestCase):
         expected = [1.0 + 2.0 * np.log(32.0), 5.0 - np.log(64.0), 4.0, float(self.truth[self.train].mean())]
         np.testing.assert_allclose(predicted, expected)
         self.assertEqual(fallbacks, [(1, 1)])
+
+    def test_the_line_is_the_least_squares_fit_over_every_training_run(self) -> None:
+        workers = np.array([2.0, 4.0, 4.0, 8.0, 16.0, 32.0])
+        truth = np.array([1.0, 4.0, 2.0, 3.5, 7.0, 0.0])
+        train = np.arange(6) < 5
+        fallbacks: list[tuple[int, int]] = []
+        predicted = fold_worker_line(np.zeros(6, dtype=np.int64), workers, truth, fallbacks)(train, ~train)
+        slope, intercept = np.polyfit(np.log(workers[train]), truth[train], 1)
+        np.testing.assert_allclose(predicted, [intercept + slope * np.log(32.0)])
+        self.assertEqual(fallbacks, [(0, 0)])
+
+    def test_groups_that_are_all_missing_give_every_run_the_fold_mean(self) -> None:
+        workers = np.array([4.0, 8.0, 16.0, 32.0])
+        truth = np.array([1.0, 3.0, 5.0, 7.0])
+        train = np.arange(4) < 2
+        fallbacks: list[tuple[int, int]] = []
+        predicted = fold_worker_line(np.full(4, -1), workers, truth, fallbacks)(train, ~train)
+        np.testing.assert_allclose(predicted, [2.0, 2.0])
+        self.assertEqual(fallbacks, [(0, 2)])
+
+    def test_every_held_out_run_of_a_single_count_group_is_counted(self) -> None:
+        workers = np.array([4.0, 4.0, 8.0, 16.0])
+        truth = np.array([1.0, 3.0, 5.0, 7.0])
+        train = np.arange(4) < 2
+        fallbacks: list[tuple[int, int]] = []
+        predicted = fold_worker_line(np.zeros(4, dtype=np.int64), workers, truth, fallbacks)(train, ~train)
+        np.testing.assert_allclose(predicted, [2.0, 2.0])
+        self.assertEqual(fallbacks, [(2, 0)])
 
     def test_the_line_is_clipped_to_the_training_range_unless_the_protocol_is_unclipped(self) -> None:
         line = fold_worker_line(self.groups, self.workers, self.truth, [])
