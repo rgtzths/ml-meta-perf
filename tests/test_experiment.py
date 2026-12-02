@@ -32,7 +32,7 @@ from ml_meta_perf.experiment import (
 )
 from tests import corpus
 
-DOCUMENTED_SECTIONS = ("search", "selection", "effects", "flexfl_practices", "opaque")
+DOCUMENTED_SECTIONS = ("search", "selection", "effects", "flexfl_practices", "opaque", "boosting_tuning")
 
 
 def scored(table, prefix: str) -> float:
@@ -320,6 +320,8 @@ class TestDocumentedDefaults(unittest.TestCase):
                     self.assertEqual(text, "per target")
                 elif isinstance(held, str):
                     self.assertEqual(text, held)
+                elif isinstance(held, tuple):
+                    self.assertEqual([float(value) for value in text.split(",")], [float(value) for value in held])
                 else:
                     self.assertEqual(float(text), float(held))
 

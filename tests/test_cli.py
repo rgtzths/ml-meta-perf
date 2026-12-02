@@ -308,6 +308,7 @@ class TestFlexFLOutputs(unittest.TestCase):
                 quiet=True,
                 baselines=False,
                 extrapolation=False,
+                tune_boosting=False,
             )
             with mock.patch.object(cli, "run_flexfl", return_value=report) as fitted:
                 cli._run_flexfl_cli(arguments)

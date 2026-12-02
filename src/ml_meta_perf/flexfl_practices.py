@@ -30,6 +30,7 @@ from ml_meta_perf.config import (
     MET,
     NOT_TESTED,
     QUALIFIED,
+    BoostingTuningConfig,
     Configuration,
     EffectsConfig,
     OpaqueConfig,
@@ -1260,6 +1261,7 @@ def build_parser() -> ArgumentParser:
     parser.add_argument("--search", type=Configuration, help="unused here")
     parser.add_argument("--selection", type=SelectionConfig, help="unused here")
     parser.add_argument("--opaque", type=OpaqueConfig, help="unused here")
+    parser.add_argument("--boosting_tuning", type=BoostingTuningConfig, help="unused here")
     parser.add_argument("--effects", type=EffectsConfig, help="min_frequency marks a stable term")
     parser.add_argument("--sweep", type=SweepConfig, help="unused here")
     parser.add_argument("--flexfl_practices", type=PracticesConfig, help="the practice criteria and thresholds")

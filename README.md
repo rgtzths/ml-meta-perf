@@ -293,6 +293,10 @@ effective configuration. E1, E2 and E3 share every one of these values.
 | `opaque.boosting_stages` | 50 | gradient boosting stages |
 | `opaque.boosting_learning_rate` | 0.1 | gradient boosting learning rate |
 | `opaque.boosting_max_depth` | 3 | gradient boosting tree depth |
+| `boosting_tuning.n_estimators` | 50, 100, 200, 500, 1000 | stages the tuned FlexFL gradient boosting baseline chooses from |
+| `boosting_tuning.learning_rate` | 0.03, 0.1, 0.3 | learning rates it chooses from |
+| `boosting_tuning.max_depth` | 2, 3, 5 | tree depths it chooses from |
+| `boosting_tuning.worker_cut` | 20 | its `extrapolate_workers` inner fold trains on runs with at most this many workers |
 
 The file's `sweep` section is the grid `ml-meta-perf-search` explores and how it chooses among
 close candidates. A test checks this table against the file.
@@ -308,6 +312,8 @@ Run options are ordinary flags:
 | `--log-target` | off | fit `log1p` of a cost target; metrics on the log scale; outputs under `flexfl/<slug>-log1p/` |
 | `--baselines` | off | FlexFL targets: also score the mean, gradient-boosting and analytic baselines; see [the FlexFL guide](FLEXFL.md) |
 | `--extrapolation` | off | FlexFL targets: `--baselines` plus the worker-count and leave-one-distribution-out protocols; see [the FlexFL guide](FLEXFL.md) |
+| `--tune-boosting` | off | FlexFL targets: `--baselines` plus gradient boosting tuned inside every training fold; see [the FlexFL guide](FLEXFL.md) |
+| `--jobs` | 1 | processes for `--tune-boosting`'s inner fits |
 | `--output` | `results` | where the equations and comma-separated value (CSV) tables go |
 | `--figures` | `assets/figures` | where the figures go |
 | `--docs` | `assets/docs` | chapter directory whose generated sections are rewritten |

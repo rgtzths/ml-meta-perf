@@ -49,15 +49,18 @@ from __future__ import annotations
 
 import hashlib
 import pickle
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.utils.parallel import Parallel, delayed
 
-from ml_meta_perf.config import Configuration, OpaqueConfig, SelectionConfig, load_config
+from ml_meta_perf.config import BoostingTuningConfig, Configuration, OpaqueConfig, SelectionConfig, load_config
 from ml_meta_perf.data import (
     DEFAULT_PATH,
     FLEXFL_EPOCH_CAP_COLUMN,
@@ -73,6 +76,7 @@ from ml_meta_perf.fit import Standardizer, ridge_solve
 from ml_meta_perf.model import Equation
 from ml_meta_perf.opaque import SEED
 from ml_meta_perf.search import search
+from ml_meta_perf.stats import r2_score
 from ml_meta_perf.terms import build_library
 from ml_meta_perf.validate import leave_one_group_out, library_rows, score
 
@@ -95,6 +99,7 @@ FL_ALGOS: tuple[str, ...] = ("CentralizedSync", "CentralizedAsync", "Decentraliz
 IN_SAMPLE = "in_sample"
 DEFAULT_SPLITS: dict[str, str] = {"loo_dataset": "dataset", "loo_model": "model"}
 ORACLE = "analytic oracle (observed n_epochs)"
+TUNED = "GradientBoosting (tuned)"
 PREDICTED = "analytic (E3 n_epochs)"
 
 FitPredict = Callable[[np.ndarray, np.ndarray], np.ndarray]
@@ -102,10 +107,13 @@ FitPredict = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 @dataclass(frozen=True)
 class BaselineComparison:
-    """One row per model and protocol: ``target, model, protocol, r2, mae, n, corpus_sha256``."""
+    """One row per model and protocol: ``target, model, protocol, r2, mae, n, corpus_sha256``.
+
+    ``tuning`` is the tuned GradientBoosting's choice in every fold it scored, when it was run."""
 
     table: pl.DataFrame
     notes: tuple[str, ...]
+    tuning: pl.DataFrame | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -116,16 +124,24 @@ class Fold:
 
     train: np.ndarray
     test: np.ndarray
+    name: str = ""
+
+
+#: The inner folds a tuned model is chosen on, from the training rows it is given.
+Inner = Callable[[np.ndarray], tuple[Fold, ...]]
 
 
 @dataclass(frozen=True)
 class Protocol:
     """Held-out folds scored together, each fold's predictions clipped to its training range when
-    ``clip``; ``analytic`` says whether the analytic rows are scored under it."""
+    ``clip``; ``analytic`` says whether the analytic rows are scored under it. ``inner`` splits a
+    fold's training rows the way the protocol splits every row, for the tuned model; without it
+    the protocol has no tuned row."""
 
     folds: tuple[Fold, ...]
     clip: bool = True
     analytic: bool = True
+    inner: Inner | None = None
 
     def __post_init__(self) -> None:
         if not self.folds:
@@ -150,7 +166,23 @@ class Protocol:
 
 def grouped(labels: np.ndarray, clip: bool = True) -> Protocol:
     """Leave-one-group-out over ``labels``: every row is held out once, by its own group."""
-    return Protocol(tuple(Fold(train, test) for _, train, test in leave_one_group_out(labels)), clip)
+    folds = tuple(Fold(train, test, name) for name, train, test in leave_one_group_out(labels))
+    return Protocol(folds, clip, inner=partial(inner_groups, labels))
+
+
+def inner_groups(labels: np.ndarray, train: np.ndarray) -> tuple[Fold, ...]:
+    """Leave-one-group-out over the groups among the ``train`` rows; none when they hold fewer than two."""
+    present = np.unique(labels[train])
+    if present.size < 2:
+        return ()
+    return tuple(Fold(train & (labels != name), train & (labels == name), str(name)) for name in present)
+
+
+def inner_workers(workers: np.ndarray, cut: float, train: np.ndarray) -> tuple[Fold, ...]:
+    """One fold training on the ``train`` rows with at most ``cut`` workers and validating on the
+    rest; none when either side is empty."""
+    low, high = train & (workers <= cut), train & (workers > cut)
+    return (Fold(low, high, f"> {cut:g} workers"),) if low.any() and high.any() else ()
 
 
 def analytic_messages(
@@ -265,6 +297,92 @@ def fold_boosting(design: np.ndarray, truth: np.ndarray, opaque: OpaqueConfig) -
     return fit_predict
 
 
+@dataclass(frozen=True)
+class TunedChoice:
+    """The grid point a tuned fold refit with, its pooled inner R2 and the seconds it took."""
+
+    n_estimators: int
+    learning_rate: float
+    max_depth: int
+    inner_r2: float
+    inner_folds: int
+    tune_seconds: float
+    refit_seconds: float
+
+
+def _staged(
+    design: np.ndarray, truth: np.ndarray, fold: Fold, stages: int, learning_rate: float, max_depth: int
+) -> np.ndarray:
+    """``fold``'s test predictions after every stage up to ``stages``, one row per stage, clipped to
+    its training range."""
+    model = GradientBoostingRegressor(
+        n_estimators=stages, learning_rate=learning_rate, max_depth=max_depth, random_state=SEED
+    )
+    model.fit(design[fold.train], truth[fold.train])
+    staged = np.asarray(list(model.staged_predict(design[fold.test])), dtype=np.float64)
+    return np.clip(staged, float(truth[fold.train].min()), float(truth[fold.train].max()))
+
+
+def tune_boosting(
+    design: np.ndarray,
+    truth: np.ndarray,
+    inner: tuple[Fold, ...],
+    tuning: BoostingTuningConfig,
+    jobs: int = 1,
+) -> tuple[tuple[int, float, int], float]:
+    """The grid point with the best R2 over every inner fold's pooled predictions, and that R2.
+
+    Each learning rate and depth is fitted once per inner fold at the largest stage count; its
+    staged predictions score every smaller one. Ties go to fewer stages, then the lower learning
+    rate, then the shallower depth."""
+    if not inner:
+        raise ValueError("tuning needs at least one inner fold")
+    stages = max(tuning.n_estimators)
+    pairs = [(rate, depth) for rate in tuning.learning_rate for depth in tuning.max_depth]
+    staged = [
+        np.asarray(block)
+        for block in Parallel(n_jobs=jobs)(
+            delayed(_staged)(design, truth, fold, stages, rate, depth) for rate, depth in pairs for fold in inner
+        )
+    ]
+    observed = np.concatenate([truth[fold.test] for fold in inner])
+    pooled = {
+        pair: np.concatenate(staged[index * len(inner) : (index + 1) * len(inner)], axis=1)
+        for index, pair in enumerate(pairs)
+    }
+    candidates = [
+        ((count, rate, depth), float(r2_score(observed, pooled[rate, depth][count - 1])))
+        for count in tuning.n_estimators
+        for rate, depth in pairs
+    ]
+    return max(candidates, key=lambda candidate: candidate[1])
+
+
+def fold_tuned_boosting(
+    design: np.ndarray,
+    truth: np.ndarray,
+    tuning: BoostingTuningConfig,
+    inner: Inner,
+    choices: list[TunedChoice],
+    jobs: int = 1,
+) -> FitPredict:
+    """GradientBoosting refit on the training rows at the grid point `tune_boosting` chooses on
+    ``inner``'s split of those rows; each fit appends its choice to ``choices``."""
+
+    def fit_predict(train: np.ndarray, test: np.ndarray) -> np.ndarray:
+        started = time.perf_counter()
+        folds = inner(train)
+        (count, rate, depth), r2 = tune_boosting(design, truth, folds, tuning, jobs)
+        tuned = time.perf_counter()
+        model = GradientBoostingRegressor(n_estimators=count, learning_rate=rate, max_depth=depth, random_state=SEED)
+        model.fit(design[train], truth[train])
+        predicted = np.asarray(model.predict(design[test]), dtype=np.float64)
+        choices.append(TunedChoice(count, rate, depth, r2, len(folds), tuned - started, time.perf_counter() - tuned))
+        return predicted
+
+    return fit_predict
+
+
 def fold_search(
     frame: pl.DataFrame, schema: Schema, truth: np.ndarray, n_terms: int, config: Configuration
 ) -> FitPredict:
@@ -316,17 +434,23 @@ def fold_fixed_form(
     return fit_predict
 
 
-def extrapolation_protocols(frame: pl.DataFrame) -> tuple[dict[str, Protocol], list[str]]:
-    """The worker-count and distribution protocols this frame can support, and why any is skipped."""
+def extrapolation_protocols(
+    frame: pl.DataFrame, worker_cut: float | None = None
+) -> tuple[dict[str, Protocol], list[str]]:
+    """The worker-count and distribution protocols this frame can support, and why any is skipped.
+
+    With ``worker_cut`` the worker protocols tune on `inner_workers`' split of their training
+    rows; without it they have no tuned row."""
     protocols: dict[str, Protocol] = {}
     notes: list[str] = []
     workers = frame[WORKER_COLUMN].to_numpy().astype(np.float64)
     low, high = WORKER_TEST_RANGE
     train, test = workers <= WORKER_TRAIN_MAX, (workers >= low) & (workers <= high)
     if train.any() and test.any():
-        fold = (Fold(train, test),)
-        protocols[WORKERS] = Protocol(fold)
-        protocols[WORKERS + UNCLIPPED] = Protocol(fold, clip=False, analytic=False)
+        fold = (Fold(train, test, f"{low:g} to {high:g} workers"),)
+        inner = None if worker_cut is None else partial(inner_workers, workers, worker_cut)
+        protocols[WORKERS] = Protocol(fold, inner=inner)
+        protocols[WORKERS + UNCLIPPED] = Protocol(fold, clip=False, analytic=False, inner=inner)
     else:
         notes.append(
             f"extrapolation protocol {WORKERS} skipped: {int(train.sum())} runs with at most "
@@ -341,11 +465,12 @@ def extrapolation_protocols(frame: pl.DataFrame) -> tuple[dict[str, Protocol], l
         notes.append(f"distribution protocols skipped: no runs with {DISTRIBUTION_COLUMN} {', '.join(absent)}")
         return protocols, notes
     folds = {
-        name: Fold(np.isin(strategy, [other for other in DISTRIBUTIONS if other != name]), strategy == name)
+        name: Fold(np.isin(strategy, [other for other in DISTRIBUTIONS if other != name]), strategy == name, name)
         for name in DISTRIBUTIONS
     }
-    protocols[POOLED_DISTRIBUTION] = Protocol(tuple(folds.values()))
-    protocols |= {f"{HOLDOUT}{name}": Protocol((fold,)) for name, fold in folds.items()}
+    inner = partial(inner_groups, strategy)
+    protocols[POOLED_DISTRIBUTION] = Protocol(tuple(folds.values()), inner=inner)
+    protocols |= {f"{HOLDOUT}{name}": Protocol((fold,), inner=inner) for name, fold in folds.items()}
     return protocols, notes
 
 
@@ -447,6 +572,78 @@ def _held_out_scores(
     return _scores(model, label, truth[scored], predicted[scored])
 
 
+TUNING_SCHEMA = {
+    "protocol": pl.String,
+    "fold": pl.String,
+    "n_train": pl.Int64,
+    "n_test": pl.Int64,
+    "inner_folds": pl.Int64,
+    "n_estimators": pl.Int64,
+    "learning_rate": pl.Float64,
+    "max_depth": pl.Int64,
+    "inner_r2": pl.Float64,
+    "tune_seconds": pl.Float64,
+    "refit_seconds": pl.Float64,
+    "reused_from": pl.String,
+}
+
+
+def _tuning_row(protocol: str, fold: Fold, choice: TunedChoice, reused_from: str) -> dict[str, object]:
+    seconds = (0.0, 0.0) if reused_from else (choice.tune_seconds, choice.refit_seconds)
+    return {
+        "protocol": protocol,
+        "fold": fold.name,
+        "n_train": int(fold.train.sum()),
+        "n_test": int(fold.test.sum()),
+        "inner_folds": choice.inner_folds,
+        "n_estimators": choice.n_estimators,
+        "learning_rate": choice.learning_rate,
+        "max_depth": choice.max_depth,
+        "inner_r2": choice.inner_r2,
+        "tune_seconds": seconds[0],
+        "refit_seconds": seconds[1],
+        "reused_from": reused_from,
+    }
+
+
+def _tuned_rows(
+    frame: pl.DataFrame,
+    schema: Schema,
+    design: np.ndarray,
+    truth: np.ndarray,
+    protocols: Mapping[str, Protocol],
+    tuning: BoostingTuningConfig,
+    jobs: int,
+    notes: list[str],
+) -> tuple[list[dict[str, object]], pl.DataFrame]:
+    """The tuned GradientBoosting's score rows and one tuning row per protocol and fold. A fold
+    shared by two protocols is tuned once; the later protocol's row names the earlier one in
+    ``reused_from`` and records no seconds."""
+    choices: list[TunedChoice] = []
+    every = np.ones(truth.shape[0], dtype=bool)
+    datasets = groups(frame, schema.dataset_column)
+    whole = fold_tuned_boosting(design, truth, tuning, partial(inner_groups, datasets), choices, jobs)
+    rows = [_scores(TUNED, IN_SAMPLE, truth, in_sample(whole, truth.shape[0], schema.bounds))]
+    log = [_tuning_row(IN_SAMPLE, Fold(every, every, "all"), choices[-1], "")]
+    fits: dict[Fold, np.ndarray] = {}
+    fitted: dict[Fold, tuple[str, TunedChoice]] = {}
+    for label, protocol in protocols.items():
+        inner = protocol.inner
+        if inner is None or not all(inner(fold.train) for fold in protocol.folds):
+            notes.append(f"{TUNED} skipped for {label}: a training fold has no inner split to tune on")
+            continue
+        new = [fold for fold in protocol.folds if fold not in fits]
+        start = len(choices)
+        fit_predict = fold_tuned_boosting(design, truth, tuning, inner, choices, jobs)
+        predicted = held_out(fit_predict, truth, protocol, schema.bounds, fits)
+        fitted |= {fold: (label, choice) for fold, choice in zip(new, choices[start:], strict=True)}
+        rows.append(_held_out_scores(TUNED, label, truth, predicted, protocol))
+        for fold in protocol.folds:
+            origin, choice = fitted[fold]
+            log.append(_tuning_row(label, fold, choice, "" if origin == label else origin))
+    return rows, pl.DataFrame(log, schema=TUNING_SCHEMA)
+
+
 def run_baselines(
     path: str | Path | None,
     schema: Schema,
@@ -457,6 +654,8 @@ def run_baselines(
     report: FlexFLReport | None = None,
     splits: Mapping[str, np.ndarray] | None = None,
     extrapolation: bool = False,
+    tuning: BoostingTuningConfig | None = None,
+    jobs: int = 1,
 ) -> BaselineComparison:
     """Score E3 and every baseline that applies to ``schema``'s target on the CSV at ``path``.
 
@@ -467,6 +666,10 @@ def run_baselines(
     may then not use. E3 (fixed form) copies E3's own scores for the protocols E3 reports and
     refits the published equation's weights per fold for the rest. The analytic rows skip the
     unclipped worker protocol (``analytic=False``), which would repeat them.
+
+    ``tuning`` adds the tuned GradientBoosting rows, each fold's grid point chosen on its own
+    training rows split as the protocol splits every row (`fold_tuned_boosting`), on ``jobs``
+    processes; the in-sample row chooses on leave-one-dataset-out over every row.
     """
     resolved = Path(path) if path is not None else DEFAULT_PATH
     study = load_config()
@@ -481,7 +684,7 @@ def run_baselines(
     protocols = {label: grouped(labels) for label, labels in resolve_splits(frame, schema, splits).items()}
     notes: list[str] = []
     if extrapolation:
-        added, skipped = extrapolation_protocols(frame)
+        added, skipped = extrapolation_protocols(frame, None if tuning is None else tuning.worker_cut)
         taken = sorted(EXTRAPOLATION_PROTOCOLS & set(protocols))
         if taken:
             raise ValueError(f"splits {taken} are reserved for the extrapolation protocols")
@@ -530,6 +733,10 @@ def run_baselines(
             )
             for label, protocol in protocols.items()
         ]
+    tuned = None
+    if tuning is not None:
+        tuned_rows, tuned = _tuned_rows(frame, schema, design, truth, protocols, tuning, jobs, notes)
+        rows += tuned_rows
 
     if schema.target_column == ANALYTIC_TARGET:
         columns, reason = _analytic_inputs(frame, schema)
@@ -554,6 +761,8 @@ def run_baselines(
 
     digest = corpus_digest(resolved)
     label = schema.label if schema.task_type is None else f"{schema.label} ({schema.task_type})"
+    if tuned is not None:
+        tuned = tuned.select(pl.lit(label).alias("target"), pl.all(), pl.lit(digest).alias("corpus_sha256"))
     table = pl.DataFrame(
         [{"target": label, **row, "corpus_sha256": digest} for row in rows],
         schema={
@@ -566,4 +775,4 @@ def run_baselines(
             "corpus_sha256": pl.String,
         },
     )
-    return BaselineComparison(table, tuple(notes))
+    return BaselineComparison(table, tuple(notes), tuned)

@@ -48,6 +48,7 @@ from jsonargparse import ActionConfigFile, ArgumentParser  # pyright: ignore[rep
 
 from ml_meta_perf.config import (
     DEFAULT_CONFIG_PATH,
+    BoostingTuningConfig,
     Configuration,
     EffectsConfig,
     OpaqueConfig,
@@ -171,6 +172,7 @@ def build_parser() -> ArgumentParser:
     parser.add_argument("--search", type=Configuration, help="the base configuration the grid varies")
     parser.add_argument("--selection", type=SelectionConfig, help="the length rule applied to every point")
     parser.add_argument("--opaque", type=OpaqueConfig, help="carried into the proposal unchanged")
+    parser.add_argument("--boosting_tuning", type=BoostingTuningConfig, help="carried into the proposal unchanged")
     parser.add_argument("--effects", type=EffectsConfig, help="the feature evidence filters")
     parser.add_argument("--sweep", type=SweepConfig, help="the grid and the choice among close candidates")
     parser.add_argument("--flexfl_practices", type=PracticesConfig, help="carried into the proposal unchanged")
@@ -197,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         sweep=arguments.sweep,
         effects=arguments.effects,
         flexfl_practices=arguments.flexfl_practices,
+        boosting_tuning=arguments.boosting_tuning,
     )
     points = grid(study)
     output = Path(arguments.output)

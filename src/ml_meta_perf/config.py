@@ -21,6 +21,7 @@ Study chapter: [3. Term generation and selection][study-chapter] -- the rational
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from dataclasses import dataclass
@@ -101,6 +102,29 @@ class OpaqueConfig:
     boosting_stages: int
     boosting_learning_rate: float
     boosting_max_depth: int
+
+
+@dataclass(frozen=True)
+class BoostingTuningConfig:
+    """The grid the tuned GradientBoosting baseline searches inside every training fold
+    (`ml_meta_perf.flexfl_baselines`), each list strictly increasing."""
+
+    n_estimators: tuple[int, ...]
+    learning_rate: tuple[float, ...]
+    max_depth: tuple[int, ...]
+    #: ``extrapolate_workers``' inner fold trains on the training runs with at most this many
+    #: workers and validates on the training runs with more.
+    worker_cut: float
+
+    def __post_init__(self) -> None:
+        for name in ("n_estimators", "learning_rate", "max_depth"):
+            values = getattr(self, name)
+            if not values or any(value <= 0 for value in values):
+                raise ValueError(f"{name} needs at least one positive value, got {values}")
+            if any(later <= earlier for earlier, later in itertools.pairwise(values)):
+                raise ValueError(f"{name} must be strictly increasing, got {values}")
+        if not math.isfinite(self.worker_cut):
+            raise ValueError(f"worker_cut must be finite, got {self.worker_cut}")
 
 
 @dataclass(frozen=True)
@@ -200,11 +224,13 @@ class StudyConfig:
     sweep: SweepConfig
     effects: EffectsConfig
     flexfl_practices: PracticesConfig
+    boosting_tuning: BoostingTuningConfig
 
 
 def parse_config(payload: dict[str, Any]) -> StudyConfig:
     """Build the typed configuration from the file's JSON object; unknown keys are an error."""
     sweep = payload["sweep"]
+    tuning = payload["boosting_tuning"]
     return StudyConfig(
         search=Configuration(**payload["search"]),
         selection=SelectionConfig(**payload["selection"]),
@@ -217,6 +243,12 @@ def parse_config(payload: dict[str, Any]) -> StudyConfig:
             arities=tuple(int(value) for value in sweep["arities"]),
             readable_terms=int(sweep["readable_terms"]),
             band=float(sweep["band"]),
+        ),
+        boosting_tuning=BoostingTuningConfig(
+            n_estimators=tuple(int(value) for value in tuning["n_estimators"]),
+            learning_rate=tuple(float(value) for value in tuning["learning_rate"]),
+            max_depth=tuple(int(value) for value in tuning["max_depth"]),
+            worker_cut=float(tuning["worker_cut"]),
         ),
     )
 

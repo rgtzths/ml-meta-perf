@@ -111,6 +111,7 @@ every fitted model are clipped to the training fold's range, as E3's are.
   restricts the rows.
 - `GradientBoosting (<n> stages)`: scikit-learn's regressor on the E3 fit's features, at the
   `opaque` sizes in `config/study.json`, untuned.
+- `GradientBoosting (tuned)`: with `--tune-boosting` only; see [Tuned gradient boosting](#tuned-gradient-boosting).
 - `analytic oracle (observed n_epochs)` and `analytic (E3 n_epochs)`: `comm_bytes_total` only,
   with no fitted constant and never clipped. A model-sized message carries its pickled size, the
   `{"type", "data"}` dictionary FlexFL's Raw message layer pickles at protocol 4 with the weights
@@ -155,6 +156,29 @@ included, so these `E3 (fixed form)` scores are an upper estimate too; `E3 (form
 the row whose terms no held-out target chose. A protocol whose fold has an empty side, or a
 corpus missing one of the three strategies, is skipped with a note on stderr and in
 `baseline_notes.txt`.
+
+## Tuned gradient boosting
+
+`--tune-boosting` does what `--baselines` does, with the extrapolation protocols when
+`--extrapolation` is also given, and adds a `GradientBoosting (tuned)` row under every
+protocol. Each fold chooses its stages, learning rate and depth from the `boosting_tuning`
+grid in `config/study.json` on its own training rows only, split the way the protocol splits
+every row: by dataset under `loo_dataset`, by `fl_algo` under `loo_model`, by `strategy`
+under `loo_distribution` and the `holdout_` protocols, by the extra split's own labels under
+an extra split, and under the two worker protocols into the training runs with at most
+`boosting_tuning.worker_cut` workers and those with more. The grid point with the best R2
+over the pooled inner predictions, each clipped to its inner training range, wins; ties go to
+fewer stages, then the lower learning rate, then the shallower depth. The fold then refits at
+that point on all its training rows. The in-sample row chooses on leave-one-dataset-out over
+every row and refits on every row, so it is descriptive, not held out. A protocol whose
+training fold has no inner split, such as fewer than two groups, gets no tuned row and a note.
+
+It also writes `baseline_tuning.csv`: one row per protocol and fold with `target`,
+`protocol`, `fold` (the held-out group), `n_train`, `n_test`, `inner_folds`, the chosen
+`n_estimators`, `learning_rate` and `max_depth`, `inner_r2`, `tune_seconds`,
+`refit_seconds`, `reused_from` and `corpus_sha256`. Protocols that share a fold share its fit:
+the later one names the earlier in `reused_from` and records zero seconds. `--jobs` runs the
+inner fits on that many processes; the choice does not depend on it.
 
 ## Practice diagnostics
 
@@ -220,6 +244,9 @@ ml-meta-perf --target comm_bytes_total --log-target --data meta_dataset.csv --ba
 
 # the baselines plus the worker-count and distribution protocols, in the same files
 ml-meta-perf --target comm_bytes_total --log-target --data meta_dataset.csv --extrapolation
+
+# the same, with gradient boosting tuned inside every training fold; adds baseline_tuning.csv
+ml-meta-perf --target comm_bytes_total --log-target --data meta_dataset.csv --extrapolation --tune-boosting --jobs 12
 
 # the configuration sweep on the same target
 ml-meta-perf-search --target total_time_s --log-target --data meta_dataset.csv --output results/sweep_time
