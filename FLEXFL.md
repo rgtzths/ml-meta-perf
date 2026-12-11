@@ -94,11 +94,21 @@ no configured margin needs an explicit `--effects` configuration.
 
 `--baselines` scores these beside the E3 fit, in-sample and under LODO and LOMO, and writes
 `baseline_comparison.csv` next to the equation: one row per model and protocol with
-`target`, `model`, `protocol`, `r2`, `mae`, `n` and `corpus_sha256`, the first twelve hex
-digits of the CSV's SHA-256. It also writes `baseline_notes.txt`, empty unless a baseline was
+`target`, `model`, `protocol`, `r2`, `mae`, the ranking columns below, `n` and `corpus_sha256`,
+the first twelve hex digits of the CSV's SHA-256. It also writes `baseline_notes.txt`, empty unless a baseline was
 skipped or fell back. Every model is scored on the fitted scale, `log1p` with `--log-target`. In-sample
 predictions are bounded only by the target's bounds, as E3's are. Held-out predictions of
 every fitted model are clipped to the training fold's range, as E3's are.
+
+The ranking columns score the same predictions as `r2` and `mae`. `spearman` is their rank
+correlation with the target, pooled over every scored row; it is empty when fewer than two rows
+are scored or the target or the predictions are constant over them, as the mean's are within a
+fold. `auc` is the ROC AUC of the predictions for a run lying above the median target of the
+scored rows, a run at the median counting below and tied predictions counting half; it is empty
+when every scored run lies on one side. Both are empty when a target or prediction is not finite. The `mean_fold_`, `median_fold_` and `min_fold_` columns of `spearman` and `auc` score
+each held-out fold on its own rows, each fold split at its own median, and take the mean, the
+median and the minimum over the folds where the value is defined. In-sample rows leave the six
+fold columns empty.
 
 - `E3 (fixed form)`: the E3 fit's own scores in-sample and under LODO and LOMO; under any
   other protocol its published terms refit per fold, as [Extrapolation](#extrapolation)
