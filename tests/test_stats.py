@@ -3,9 +3,11 @@
 import unittest
 
 import numpy as np
+from sklearn.metrics import roc_auc_score
 
 from ml_meta_perf.stats import (
     mae,
+    median_split_auc,
     pearson,
     pearson_columns,
     r2_score,
@@ -109,6 +111,29 @@ class TestSmape(unittest.TestCase):
         a = np.array([0.2, 0.8, 0.5])
         b = np.array([0.3, 0.6, 0.9])
         self.assertAlmostEqual(smape(a, b), smape(b, a))
+
+
+class TestMedianSplitAuc(unittest.TestCase):
+    def test_matches_sklearn_on_tied_values(self) -> None:
+        generator = np.random.default_rng(3)
+        truth = generator.integers(0, 6, 200).astype(np.float64)
+        prediction = np.round(truth + generator.normal(0.0, 2.0, 200))
+        expected = roc_auc_score(truth > np.median(truth), prediction)
+        self.assertAlmostEqual(median_split_auc(truth, prediction), expected, places=12)
+
+    def test_perfect_reversed_and_constant_predictions(self) -> None:
+        truth = np.array([1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(median_split_auc(truth, truth), 1.0)
+        self.assertEqual(median_split_auc(truth, -truth), 0.0)
+        self.assertEqual(median_split_auc(truth, np.zeros(4)), 0.5)
+
+    def test_a_row_at_the_median_counts_below(self) -> None:
+        truth = np.array([1.0, 2.0, 3.0])
+        self.assertEqual(median_split_auc(truth, np.array([1.0, 0.0, 2.0])), 1.0)
+
+    def test_undefined_without_both_sides(self) -> None:
+        self.assertTrue(np.isnan(median_split_auc(np.full(5, 2.0), np.arange(5.0))))
+        self.assertTrue(np.isnan(median_split_auc(np.zeros(0), np.zeros(0))))
 
 
 class TestRankColumns(unittest.TestCase):

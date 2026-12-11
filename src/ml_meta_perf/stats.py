@@ -95,6 +95,19 @@ def spearman(first: np.ndarray, second: np.ndarray) -> float:
     return pearson(rankdata(first), rankdata(second))
 
 
+def median_split_auc(truth: np.ndarray, prediction: np.ndarray) -> float:
+    """ROC AUC of ``prediction`` for ``truth`` above its median, tied predictions counting half.
+
+    NaN when no row lies above the median or none at or below it."""
+    above = truth > np.median(truth) if truth.shape[0] else np.zeros(0, dtype=bool)
+    positives = int(above.sum())
+    negatives = above.shape[0] - positives
+    if positives == 0 or negatives == 0:
+        return float("nan")
+    ranks = rankdata(prediction)
+    return float((ranks[above].sum() - positives * (positives + 1) / 2) / (positives * negatives))
+
+
 def r2_score(truth: np.ndarray, prediction: np.ndarray) -> float:
     """Coefficient of determination against the mean of ``truth``.
 

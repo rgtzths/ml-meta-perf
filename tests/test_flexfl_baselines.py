@@ -37,6 +37,7 @@ from ml_meta_perf.flexfl_baselines import (
     resolve_splits,
     run_baselines,
 )
+from ml_meta_perf.stats import median_split_auc, spearman
 from ml_meta_perf.terms import Library
 from ml_meta_perf.validate import leave_one_group_out, score
 from tests.test_flexfl_schema import FIXTURE, TINY, TINY_FLAGS
@@ -402,7 +403,26 @@ class RunBaselinesTest(unittest.TestCase):
                 score(truth, out_of_fold(boosting, truth, labels)).r2,
                 places=12,
             )
-        self.assertEqual(table.columns, ["target", "model", "protocol", "r2", "mae", "n", "corpus_sha256"])
+        self.assertEqual(
+            table.columns,
+            [
+                "target",
+                "model",
+                "protocol",
+                "r2",
+                "mae",
+                "spearman",
+                "auc",
+                "mean_fold_spearman",
+                "median_fold_spearman",
+                "min_fold_spearman",
+                "mean_fold_auc",
+                "median_fold_auc",
+                "min_fold_auc",
+                "n",
+                "corpus_sha256",
+            ],
+        )
         self.assertEqual(models(table), E3 | LEARNED)
         self.assertEqual(table.height, 11)
         per_fold = table.filter(pl.col("model") == "E3 (form per fold)")
@@ -412,6 +432,54 @@ class RunBaselinesTest(unittest.TestCase):
         self.assertAlmostEqual(cell(table, "mean", "in_sample", "r2"), 0.0, places=12)
         self.assertGreater(cell(table, "GradientBoosting (50 stages)", "in_sample", "r2"), 0.5)
         self.assertEqual(comparison.notes, (SKIPPED,))
+
+    def test_ranking_columns_score_the_rows_r2_and_mae_score(self) -> None:
+        schema = flexfl_schema("comm_bytes_total")
+        report = experiment.run_flexfl(
+            FIXTURE,
+            schema,
+            TINY,
+            effects_config=EffectsConfig({"comm_bytes_total": 0.1}, min_direction=0.15, min_frequency=0.5),
+        )
+        table = run_baselines(FIXTURE, schema, TINY, report=report).table
+        e3 = report.equation
+        frame = load(FIXTURE, schema, extra_columns=ANALYTIC_COLUMNS)
+        truth = target(frame, schema)
+        fitted = e3.equation.predict(columns_as_arrays(frame, report.schema.features))
+        self.assertEqual(score(truth, fitted).r2, e3.in_sample["r2"])
+        self.assertEqual(cell(table, "E3 (fixed form)", "in_sample", "spearman"), spearman(truth, fitted))
+        self.assertEqual(cell(table, "E3 (fixed form)", "in_sample", "auc"), median_split_auc(truth, fitted))
+        in_sample = table.filter(pl.col("protocol") == "in_sample")
+        for column in baselines.RANKING_COLUMNS[2:]:
+            self.assertEqual(in_sample[column].null_count(), in_sample.height)
+        features = columns_as_arrays(frame, report.schema.features)
+        design = np.column_stack([features[name] for name in report.schema.features])
+        boosting = fold_boosting(design, truth, load_config().opaque)
+        for protocol, labels in resolve_splits(frame, schema, None).items():
+            path = e3.paths[protocol][e3.n_terms].predictions
+            self.assertEqual(
+                cell(table, "E3 (fixed form)", protocol, "spearman"), e3.cross_validated[protocol]["spearman"]
+            )
+            self.assertEqual(cell(table, "E3 (fixed form)", protocol, "auc"), median_split_auc(truth, path))
+            predicted = out_of_fold(boosting, truth, labels)
+            folds = [test for _, _, test in leave_one_group_out(labels)]
+            aucs = [median_split_auc(truth[test], predicted[test]) for test in folds]
+            defined = [value for value in aucs if not np.isnan(value)]
+            spearmans = [spearman(truth[test], predicted[test]) for test in folds]
+            row = table.filter(
+                (pl.col("model") == "GradientBoosting (50 stages)") & (pl.col("protocol") == protocol)
+            ).row(0, named=True)
+            self.assertAlmostEqual(row["spearman"], spearman(truth, predicted), places=12)
+            self.assertAlmostEqual(row["auc"], median_split_auc(truth, predicted), places=12)
+            self.assertAlmostEqual(row["mean_fold_spearman"], float(np.mean(spearmans)), places=12)
+            self.assertAlmostEqual(row["median_fold_spearman"], float(np.median(spearmans)), places=12)
+            self.assertAlmostEqual(row["min_fold_spearman"], min(spearmans), places=12)
+            if defined:
+                self.assertAlmostEqual(row["mean_fold_auc"], float(np.mean(defined)), places=12)
+                self.assertAlmostEqual(row["median_fold_auc"], float(np.median(defined)), places=12)
+                self.assertAlmostEqual(row["min_fold_auc"], min(defined), places=12)
+            else:
+                self.assertIsNone(row["mean_fold_auc"])
 
     def test_comm_bytes_with_the_analytic_columns(self) -> None:
         schema = flexfl_schema("comm_bytes_total", log_target=True)

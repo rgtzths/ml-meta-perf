@@ -86,7 +86,7 @@ from ml_meta_perf.fit import Standardizer, ridge_solve
 from ml_meta_perf.model import Equation
 from ml_meta_perf.opaque import SEED
 from ml_meta_perf.search import search
-from ml_meta_perf.stats import r2_score
+from ml_meta_perf.stats import median_split_auc, r2_score, spearman
 from ml_meta_perf.terms import build_library
 from ml_meta_perf.validate import leave_one_group_out, library_rows, score
 
@@ -114,13 +114,24 @@ DEFAULT_SPLITS: dict[str, str] = {"loo_dataset": "dataset", "loo_model": "model"
 ORACLE = "analytic oracle (observed n_epochs)"
 TUNED = "GradientBoosting (tuned)"
 PREDICTED = "analytic (E3 n_epochs)"
+RANKING_COLUMNS: tuple[str, ...] = (
+    "spearman",
+    "auc",
+    "mean_fold_spearman",
+    "median_fold_spearman",
+    "min_fold_spearman",
+    "mean_fold_auc",
+    "median_fold_auc",
+    "min_fold_auc",
+)
 
 FitPredict = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 
 @dataclass(frozen=True)
 class BaselineComparison:
-    """One row per model and protocol: ``target, model, protocol, r2, mae, n, corpus_sha256``.
+    """One row per model and protocol: ``target, model, protocol, r2, mae``, the `RANKING_COLUMNS`,
+    ``n, corpus_sha256``.
 
     ``tuning`` is the tuned GradientBoosting's choice in every fold it scored, when it was run."""
 
@@ -647,9 +658,45 @@ def epoch_predictions(
     return {label: np.clip(values, 1.0, cap) for label, values in predicted.items()}
 
 
+def _defined(value: float) -> float | None:
+    return None if np.isnan(value) else value
+
+
+def _ranking(truth: np.ndarray, predicted: np.ndarray) -> dict[str, float | None]:
+    return {"spearman": spearman(truth, predicted), "auc": _defined(median_split_auc(truth, predicted))}
+
+
+def _spread(values: list[float]) -> tuple[float | None, float | None, float | None]:
+    defined = [value for value in values if not np.isnan(value)]
+    return (float(np.mean(defined)), float(np.median(defined)), min(defined)) if defined else (None, None, None)
+
+
+def _fold_ranking(truth: np.ndarray, predicted: np.ndarray, protocol: Protocol) -> dict[str, float | None]:
+    """Spearman and median-split AUC of every fold on its own held-out rows: their mean, median and
+    minimum, over the folds where each is defined."""
+    tests = [fold.test for fold in protocol.folds]
+    spearmans = _spread([spearman(truth[test], predicted[test]) for test in tests])
+    aucs = _spread([median_split_auc(truth[test], predicted[test]) for test in tests])
+    return {
+        "mean_fold_spearman": spearmans[0],
+        "median_fold_spearman": spearmans[1],
+        "min_fold_spearman": spearmans[2],
+        "mean_fold_auc": aucs[0],
+        "median_fold_auc": aucs[1],
+        "min_fold_auc": aucs[2],
+    }
+
+
 def _scores(model: str, protocol: str, truth: np.ndarray, predicted: np.ndarray) -> dict[str, object]:
     scores = score(truth, predicted)
-    return {"model": model, "protocol": protocol, "r2": scores.r2, "mae": scores.mae, "n": scores.n}
+    return {
+        "model": model,
+        "protocol": protocol,
+        "r2": scores.r2,
+        "mae": scores.mae,
+        **_ranking(truth, predicted),
+        "n": scores.n,
+    }
 
 
 def lookup_rows(
@@ -714,7 +761,7 @@ def _held_out_scores(
     model: str, label: str, truth: np.ndarray, predicted: np.ndarray, protocol: Protocol
 ) -> dict[str, object]:
     scored = protocol.scored
-    return _scores(model, label, truth[scored], predicted[scored])
+    return _scores(model, label, truth[scored], predicted[scored]) | _fold_ranking(truth, predicted, protocol)
 
 
 TUNING_SCHEMA = {
@@ -843,12 +890,27 @@ def run_baselines(
     fixed_fits: dict[Fold, np.ndarray] = {}
 
     rows: list[dict[str, object]] = [
-        {"model": "E3 (fixed form)", "protocol": IN_SAMPLE, **{k: e3.in_sample[k] for k in ("r2", "mae", "n")}}
+        {
+            "model": "E3 (fixed form)",
+            "protocol": IN_SAMPLE,
+            **{k: e3.in_sample[k] for k in ("r2", "mae", "n")},
+            **_ranking(truth, e3.equation.predict(features)),
+        }
     ]
     for label, protocol in protocols.items():
         if label in e3.cross_validated:
             reported = {k: e3.cross_validated[label][k] for k in ("r2", "mae", "n")}
-            rows.append({"model": "E3 (fixed form)", "protocol": label, **reported})
+            pooled = e3.paths[label][e3.n_terms].predictions
+            scored = protocol.scored
+            rows.append(
+                {
+                    "model": "E3 (fixed form)",
+                    "protocol": label,
+                    **reported,
+                    **_ranking(truth[scored], pooled[scored]),
+                    **_fold_ranking(truth, pooled, protocol),
+                }
+            )
         else:
             fixed = fixed or fold_fixed_form(e3.equation, features, truth, config.penalty)
             predicted = held_out(fixed, truth, protocol, schema.bounds, fixed_fits)
@@ -918,6 +980,7 @@ def run_baselines(
             "protocol": pl.String,
             "r2": pl.Float64,
             "mae": pl.Float64,
+            **dict.fromkeys(RANKING_COLUMNS, pl.Float64),
             "n": pl.Int64,
             "corpus_sha256": pl.String,
         },
