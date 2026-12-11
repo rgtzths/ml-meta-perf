@@ -662,8 +662,25 @@ def _defined(value: float) -> float | None:
     return None if np.isnan(value) else value
 
 
-def _ranking(truth: np.ndarray, predicted: np.ndarray) -> dict[str, float | None]:
-    return {"spearman": spearman(truth, predicted), "auc": _defined(median_split_auc(truth, predicted))}
+def _rank_correlation(truth: np.ndarray, predicted: np.ndarray, computed: float | None = None) -> float:
+    """`spearman`, or NaN when it is undefined: fewer than two rows, a constant side or a value
+    that is not finite. ``computed`` is a `spearman` of the same rows already at hand."""
+    rankable = (
+        truth.shape[0] >= 2
+        and bool(np.isfinite(truth).all() and np.isfinite(predicted).all())
+        and np.ptp(truth) > 0
+        and np.ptp(predicted) > 0
+    )
+    if not rankable:
+        return float("nan")
+    return spearman(truth, predicted) if computed is None else computed
+
+
+def _ranking(truth: np.ndarray, predicted: np.ndarray, computed: float | None = None) -> dict[str, float | None]:
+    return {
+        "spearman": _defined(_rank_correlation(truth, predicted, computed)),
+        "auc": _defined(median_split_auc(truth, predicted)),
+    }
 
 
 def _spread(values: list[float]) -> tuple[float | None, float | None, float | None]:
@@ -675,7 +692,7 @@ def _fold_ranking(truth: np.ndarray, predicted: np.ndarray, protocol: Protocol) 
     """Spearman and median-split AUC of every fold on its own held-out rows: their mean, median and
     minimum, over the folds where each is defined."""
     tests = [fold.test for fold in protocol.folds]
-    spearmans = _spread([spearman(truth[test], predicted[test]) for test in tests])
+    spearmans = _spread([_rank_correlation(truth[test], predicted[test]) for test in tests])
     aucs = _spread([median_split_auc(truth[test], predicted[test]) for test in tests])
     return {
         "mean_fold_spearman": spearmans[0],
@@ -694,7 +711,7 @@ def _scores(model: str, protocol: str, truth: np.ndarray, predicted: np.ndarray)
         "protocol": protocol,
         "r2": scores.r2,
         "mae": scores.mae,
-        **_ranking(truth, predicted),
+        **_ranking(truth, predicted, scores.spearman),
         "n": scores.n,
     }
 

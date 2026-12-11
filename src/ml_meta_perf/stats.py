@@ -98,7 +98,9 @@ def spearman(first: np.ndarray, second: np.ndarray) -> float:
 def median_split_auc(truth: np.ndarray, prediction: np.ndarray) -> float:
     """ROC AUC of ``prediction`` for ``truth`` above its median, tied predictions counting half.
 
-    NaN when no row lies above the median or none at or below it."""
+    NaN when no row lies above the median or none at or below it, or when a value is not finite."""
+    if not (np.isfinite(truth).all() and np.isfinite(prediction).all()):
+        return float("nan")
     above = truth > np.median(truth) if truth.shape[0] else np.zeros(0, dtype=bool)
     positives = int(above.sum())
     negatives = above.shape[0] - positives

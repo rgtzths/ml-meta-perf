@@ -101,10 +101,11 @@ predictions are bounded only by the target's bounds, as E3's are. Held-out predi
 every fitted model are clipped to the training fold's range, as E3's are.
 
 The ranking columns score the same predictions as `r2` and `mae`. `spearman` is their rank
-correlation with the target, pooled over every scored row. `auc` is the ROC AUC of the
-predictions for a run lying above the median target of the scored rows, a run at the median
-counting below and tied predictions counting half; it is empty when every scored run lies on
-one side. The `mean_fold_`, `median_fold_` and `min_fold_` columns of `spearman` and `auc` score
+correlation with the target, pooled over every scored row; it is empty when fewer than two rows
+are scored or the target or the predictions are constant over them, as the mean's are within a
+fold. `auc` is the ROC AUC of the predictions for a run lying above the median target of the
+scored rows, a run at the median counting below and tied predictions counting half; it is empty
+when every scored run lies on one side. Both are empty when a target or prediction is not finite. The `mean_fold_`, `median_fold_` and `min_fold_` columns of `spearman` and `auc` score
 each held-out fold on its own rows, each fold split at its own median, and take the mean, the
 median and the minimum over the folds where the value is defined. In-sample rows leave the six
 fold columns empty.

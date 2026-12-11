@@ -119,6 +119,7 @@ class TestMedianSplitAuc(unittest.TestCase):
         truth = generator.integers(0, 6, 200).astype(np.float64)
         prediction = np.round(truth + generator.normal(0.0, 2.0, 200))
         expected = roc_auc_score(truth > np.median(truth), prediction)
+        assert isinstance(expected, float)
         self.assertAlmostEqual(median_split_auc(truth, prediction), expected, places=12)
 
     def test_perfect_reversed_and_constant_predictions(self) -> None:
@@ -134,6 +135,11 @@ class TestMedianSplitAuc(unittest.TestCase):
     def test_undefined_without_both_sides(self) -> None:
         self.assertTrue(np.isnan(median_split_auc(np.full(5, 2.0), np.arange(5.0))))
         self.assertTrue(np.isnan(median_split_auc(np.zeros(0), np.zeros(0))))
+
+    def test_undefined_with_a_value_that_is_not_finite(self) -> None:
+        truth = np.array([1.0, 2.0, 3.0, 4.0])
+        self.assertTrue(np.isnan(median_split_auc(truth, np.array([1.0, 2.0, np.nan, 4.0]))))
+        self.assertTrue(np.isnan(median_split_auc(np.array([1.0, np.inf, 3.0, 4.0]), truth)))
 
 
 class TestRankColumns(unittest.TestCase):
